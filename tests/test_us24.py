@@ -1,5 +1,7 @@
 import pytest
+from django.contrib.auth.forms import UserCreationForm
 from django.contrib.auth.models import Group
+from django.db import IntegrityError
 from django.test import Client
 from django.urls import reverse
 
@@ -68,6 +70,50 @@ def test_duplicate_username_is_rejected(client, django_user_model):
     for username in (USERNAME, USERNAME.upper()):
         assert "username" in register(client, username=username).context["form"].errors
     assert django_user_model.objects.count() == 1
+
+
+def test_signed_in_user_cannot_register_another_account(client, django_user_model):
+    user = django_user_model.objects.create_user("existing_resident", password=PASSWORD)
+    client.force_login(user)
+
+    assert register(client).url == reverse("dashboard:public_home")
+    assert not django_user_model.objects.filter(username=USERNAME).exists()
+    assert client.session["_auth_user_id"] == str(user.pk)
+
+
+def test_username_taken_after_validation_is_rejected(client, django_user_model, monkeypatch):
+    validate = UserCreationForm.is_valid
+
+    def validate_then_claim_username(form):
+        valid = validate(form)
+        if valid:
+            # Simulate another signup committing after validation but before the insert.
+            django_user_model.objects.create_user(USERNAME, password="Existing-Account!6245")
+        return valid
+
+    monkeypatch.setattr(UserCreationForm, "is_valid", validate_then_claim_username)
+
+    response = register(client)
+
+    assert response.status_code == 200
+    assert "already exists" in response.context["form"].errors["username"][0]
+    existing = django_user_model.objects.get(username=USERNAME)
+    assert existing.check_password("Existing-Account!6245")
+    assert "_auth_user_id" not in client.session
+
+
+def test_unrelated_integrity_error_is_not_reported_as_duplicate(client, django_user_model, monkeypatch):
+    def fail_save(form):
+        django_user_model.objects.create_user(form.cleaned_data["username"], password=PASSWORD)
+        raise IntegrityError("Unexpected write constraint")
+
+    monkeypatch.setattr(UserCreationForm, "save", fail_save)
+
+    with pytest.raises(IntegrityError, match="Unexpected write constraint"):
+        register(client)
+
+    assert not django_user_model.objects.filter(username=USERNAME).exists()
+    assert "_auth_user_id" not in client.session
 
 
 def test_account_forms_require_csrf(django_user_model):
