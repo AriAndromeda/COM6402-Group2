@@ -129,3 +129,6 @@ STATIC_URL = 'static/'
 # US07c - Staff authentication settings
 LOGIN_URL = "/login/"
 LOGIN_REDIRECT_URL = "/"
+
+# US22: seconds between dashboard refreshes.
+DASHBOARD_REFRESH_SECONDS = os.environ.get("DASHBOARD_REFRESH_SECONDS", "30")

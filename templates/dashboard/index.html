@@ -1,3 +1,4 @@
+{% load static %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -458,13 +459,18 @@
         <h1>Heat Shield – Staff Dashboard</h1>
         <p>Current requests and centre capacity</p>
     </div>
-    <button type="button" class="refresh-btn" onclick="location.reload()" aria-label="Refresh dashboard data">&#x21BB; Refresh</button>
+    <div>
+        <button type="button" class="refresh-btn" id="dashboard-refresh" hidden>Refresh now</button>
+        <button type="button" class="refresh-btn" id="dashboard-pause" aria-pressed="false" hidden>Pause auto-refresh</button>
+    </div>
 </header>
 
-<main id="main-content" class="container">
+<main id="main-content" class="container" data-refresh-seconds="{{ refresh_seconds }}"
+      data-refresh-ready="{{ data_unavailable|yesno:'false,true' }}">
+    <p id="dashboard-refresh-status" role="status">{% if data_unavailable %}Some dashboard data is unavailable. Refresh to try again.{% endif %}</p>
 
     <!-- ====== REQUEST METRICS ====== -->
-    <div class="metrics" role="group" aria-label="Request metrics summary">
+    <div class="metrics" id="dashboard-metrics" role="group" aria-label="Request metrics summary">
         <div class="metric-card" role="region" aria-label="Total Requests: {{ total_requests }}">
             <span class="value" aria-hidden="true">{{ total_requests }}</span>
             <span class="label">Total Requests</span>
@@ -540,7 +546,7 @@
                 <th>Status</th>
             </tr>
         </thead>
-        <tbody>
+        <tbody id="dashboard-requests">
             {% for r in requests_data %}
             <tr>
 
@@ -593,7 +599,7 @@
                     <th id="th-utilisation">Utilisation</th>
                 </tr>
             </thead>
-            <tbody>
+            <tbody id="dashboard-centres">
                 {% for c in centres %}
                 <tr>
                     <td data-label="Centre">{{ c.name }}</td>
@@ -633,7 +639,8 @@
 
 </main>
 
-<footer>Data refreshes automatically — last updated {{ now }}</footer>
+<footer id="dashboard-updated">{% if not data_unavailable %}Last updated <time datetime="{{ updated_at|date:'c' }}">{{ updated_at|date:'H:i:s T' }}</time>{% endif %}</footer>
+<script src="{% static 'dashboard/refresh.js' %}" defer></script>
 
 </body>
 </html>
