@@ -1,0 +1,201 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from threading import Barrier, current_thread
+
+import pytest
+from sqlalchemy import create_engine, event, inspect
+from sqlalchemy.exc import SQLAlchemyError
+
+import app as flask_module
+from app import AuditLog, StaffUser, SupportRequest, app, db
+
+
+UTC_START = datetime(2025, 7, 1, 12, 15, tzinfo=timezone.utc)
+REQUEST_DATA = {"description": "Test request", "area": "Bolton", "category": "cooling"}
+INCLUDE_START = "?include=first_started_at"
+
+
+def test_records_first_transition_in_utc_and_preserves_it(client, staff_headers, monkeypatch):
+    class Clock(datetime):
+        now_utc = UTC_START
+
+        @classmethod
+        def now(cls, tz):
+            return cls.now_utc.astimezone(tz)
+
+    monkeypatch.setattr(flask_module, "datetime", Clock)
+    response = client.post(f"/api/requests{INCLUDE_START}", json=REQUEST_DATA)
+    assert response.json["first_started_at"] is None
+    url = f"/api/requests/{response.json['id']}{INCLUDE_START}"
+
+    def patch(**changes):
+        result = client.patch(url, json=changes, headers=staff_headers)
+        assert result.status_code == 200
+        return result.json["first_started_at"]
+
+    assert patch(description="Edited") is None
+    Clock.now_utc += timedelta(minutes=15)
+    first_started = patch(status="in progress")
+    assert datetime.fromisoformat(first_started) == Clock.now_utc
+    assert datetime.fromisoformat(first_started).tzinfo == timezone.utc
+    record = db.session.get(SupportRequest, response.json["id"])
+    assert record.first_started_at == Clock.now_utc
+    assert record.first_started_at.tzinfo == timezone.utc
+
+    for changes in [
+        {"status": "in progress"}, {"priority": "high"}, {"status": "completed"},
+        {"status": "new"}, {"status": "in progress"},
+    ]:
+        Clock.now_utc += timedelta(minutes=5)
+        assert patch(**changes) == first_started
+
+
+@pytest.mark.parametrize("initial_status, next_status", [
+    ("new", "completed"), ("in progress", "in progress"), ("completed", "in progress"),
+])
+def test_other_status_changes_do_not_infer_a_start(client, staff_headers, initial_status, next_status):
+    created = client.post(f"/api/requests{INCLUDE_START}", json={**REQUEST_DATA, "status": initial_status})
+    assert created.json["first_started_at"] is None
+    response = client.patch(
+        f"/api/requests/{created.json['id']}{INCLUDE_START}", json={"status": next_status}, headers=staff_headers
+    )
+    assert response.status_code == 200
+    assert response.json["first_started_at"] is None
+
+
+def test_clients_cannot_supply_first_started_at(client, staff_headers):
+    field = {"first_started_at": UTC_START.isoformat()}
+    assert client.post("/api/requests", json={**REQUEST_DATA, **field}).status_code == 400
+    created = client.post("/api/requests", json=REQUEST_DATA)
+    assert "first_started_at" not in created.json
+    url = f"/api/requests/{created.json['id']}{INCLUDE_START}"
+
+    assert client.patch(url, json={"status": "in progress"}).status_code == 401
+    assert client.patch(url, json={"status": "in progress", **field}, headers=staff_headers).status_code == 400
+    saved = client.get(url).json
+    assert saved["status"] == "new"
+    assert saved["first_started_at"] is None
+    assert "first_started_at" not in client.get("/api/requests").json[0]
+
+
+def test_first_start_rolls_back_when_audit_insert_fails(client, staff_headers, monkeypatch):
+    created = client.post("/api/requests", json=REQUEST_DATA)
+    url = f"/api/requests/{created.json['id']}{INCLUDE_START}"
+    monkeypatch.setitem(app.config, "PROPAGATE_EXCEPTIONS", False)
+
+    def reject_audit(mapper, connection, target):
+        if target.action == "update":
+            raise SQLAlchemyError("Test audit failure")
+
+    event.listen(AuditLog, "before_insert", reject_audit)
+    try:
+        assert client.patch(url, json={"status": "in progress"}, headers=staff_headers).status_code == 500
+    finally:
+        event.remove(AuditLog, "before_insert", reject_audit)
+
+    saved = client.get(url).json
+    assert saved["status"] == "new"
+    assert saved["first_started_at"] is None
+    assert saved["updated_at"] == created.json["updated_at"]
+    assert db.session.query(AuditLog).filter_by(action="update", resource_id=saved["id"]).count() == 0
+    retried = client.patch(url, json={"status": "in progress"}, headers=staff_headers)
+    assert retried.status_code == 200
+    assert retried.json["first_started_at"] is not None
+
+
+@pytest.fixture
+def isolated_sqlite(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{(tmp_path / 'requests.db').as_posix()}")
+    monkeypatch.setitem(app.config, "TESTING", True)
+    with app.app_context():
+        monkeypatch.setitem(db.engines, None, engine)
+        try:
+            yield engine
+        finally:
+            db.session.remove()
+            engine.dispose()
+
+
+def test_legacy_migration_is_repeatable_and_preserves_requests(isolated_sqlite):
+    with isolated_sqlite.begin() as connection:
+        connection.exec_driver_sql("""
+            CREATE TABLE support_request (
+                id INTEGER PRIMARY KEY, description VARCHAR(500) NOT NULL,
+                category VARCHAR(50) NOT NULL, area VARCHAR(80) NOT NULL,
+                priority VARCHAR(20) NOT NULL, status VARCHAR(20) NOT NULL,
+                created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+                seeded BOOLEAN DEFAULT 0
+            )
+        """)
+        connection.exec_driver_sql("""
+            INSERT INTO support_request VALUES
+              (7, 'Legacy request', 'cooling', 'Bolton', 'medium', 'in progress',
+               '2025-07-01 10:00:00', '2025-07-01 11:00:00', 1)
+        """)
+
+    for _ in range(2):
+        result = app.test_cli_runner().invoke(args=["init-db"])
+        assert result.exit_code == 0, result.exception
+
+    columns = {column["name"]: column for column in inspect(isolated_sqlite).get_columns("support_request")}
+    assert columns["first_started_at"]["nullable"]
+    assert "seeded" in columns
+    response = app.test_client().get(f"/api/requests/7{INCLUDE_START}")
+    assert response.status_code == 200
+    assert response.json["description"] == "Legacy request"
+    assert response.json["status"] == "in progress"
+    assert response.json["created_at"] == "2025-07-01 10:00:00"
+    assert response.json["updated_at"] == "2025-07-01 11:00:00"
+    assert response.json["first_started_at"] is None
+
+
+def test_competing_transitions_keep_one_timestamp(isolated_sqlite, monkeypatch):
+    from hashlib import sha256
+
+    flask_module.init_db()
+    token = "test-only-transition-token"
+    db.session.add(StaffUser(
+        username="transition_staff", role="staff", is_active=True,
+        token_hash=sha256(token.encode()).hexdigest(),
+    ))
+    record = SupportRequest(**REQUEST_DATA, created_at=UTC_START - timedelta(minutes=5))
+    db.session.add(record)
+    db.session.commit()
+    url = f"/api/requests/{record.id}{INCLUDE_START}"
+    request_id = record.id
+    db.session.remove()
+
+    barrier = Barrier(2, timeout=10)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            thread_number = int(current_thread().name.rsplit("_", 1)[-1])
+            return (UTC_START + timedelta(minutes=thread_number)).astimezone(tz)
+
+    def synchronise_writes(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE support_request SET"):
+            barrier.wait()
+
+    def patch_request(_):
+        with app.test_client() as browser:
+            response = browser.patch(
+                url, json={"status": "in progress"}, headers={"Authorization": f"Bearer {token}"}
+            )
+            assert response.status_code == 200
+            return response.json["first_started_at"]
+
+    monkeypatch.setattr(flask_module, "datetime", Clock)
+    event.listen(isolated_sqlite, "before_cursor_execute", synchronise_writes)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(patch_request, range(2))
+    finally:
+        event.remove(isolated_sqlite, "before_cursor_execute", synchronise_writes)
+
+    assert first == second
+    assert first in {UTC_START.isoformat(), (UTC_START + timedelta(minutes=1)).isoformat()}
+    saved = db.session.get(SupportRequest, request_id)
+    assert saved.status == "in progress"
+    assert saved.first_started_at.isoformat() == first
+    assert db.session.query(AuditLog).filter_by(action="update", resource_id=request_id).count() == 2

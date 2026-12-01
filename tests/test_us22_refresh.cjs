@@ -7,7 +7,10 @@ const vm = require("node:vm");
 const script = fs.readFileSync(path.join(__dirname, "../dashboard/static/dashboard/refresh.js"), "utf8");
 const template = fs.readFileSync(path.join(__dirname, "../templates/dashboard/index.html"), "utf8");
 const pauseButtonMarkup = template.match(/<button\b([^>]*\bid="dashboard-pause"[^>]*)>([^<]*)<\/button>/);
-const regionIds = ["dashboard-metrics", "dashboard-demand", "dashboard-requests", "dashboard-centres", "dashboard-updated"];
+const regionIds = [
+    "dashboard-metrics", "dashboard-demand", "dashboard-waiting-times",
+    "dashboard-requests", "dashboard-centres", "dashboard-updated",
+];
 
 function dashboardPage() {
     const nodes = new Map();

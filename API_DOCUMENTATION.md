@@ -331,3 +331,36 @@ live providers require a secret API key in the environment.
 
 Further validation, integration and security testing
 will be required before production deployment.
+
+## 13. US12 historical waiting-time estimates
+
+The request API includes the read-only `first_started_at` field when callers
+pass `?include=first_started_at`. The default response schema is unchanged. It is
+`null` until an authorised update moves a request from `new` to
+`in progress` with no earlier recorded start. The value is an ISO 8601 UTC
+timestamp saved in the same transaction as the status and US06 audit record.
+Later edits or reopening preserve it. Requests already in progress at rollout,
+requests created in progress, and requests completed without a start remain
+unobserved unless a later `new` to `in progress` transition is recorded.
+
+The standard `python app.py` startup upgrades SQLite in place. For a server
+that imports the Flask application, run `python -m flask --app app init-db`
+against its configured database before starting the new version. The upgrade
+adds a nullable column and can be rerun. Existing rows and timestamps remain
+intact, with no inferred starts. Back up the SQLite database before rollout.
+
+The staff dashboard reports estimates for areas with requests still marked
+`new`. For each area it groups names case-insensitively and calculates
+`(first_started_at - created_at).total_seconds() / 60` per observed request.
+Legacy creation timestamps without an offset are interpreted as UTC, matching
+the original writer. Missing, malformed, reversed or future observations are
+excluded. The estimate is the median of at least five valid observations,
+shown to at most one decimal place with its sample count. Smaller samples
+display **Insufficient data**. The dashboard shows area-level aggregates.
+
+The median describes time to first processing, rather than time to a booking
+or completed service. It combines categories and priorities, uses the recorded
+area at dashboard read time, and includes all valid retained history. It does
+not model current staffing, queue size, or changes in demand. Recent rollout,
+reopened legacy requests, and changes in service patterns can affect how
+representative the estimate is.

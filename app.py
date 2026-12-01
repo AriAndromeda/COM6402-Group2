@@ -33,7 +33,9 @@ from functools import wraps
 
 from flask import Flask, g, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import update
+from sqlalchemy import case, inspect, literal, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.types import String, TypeDecorator
 
 from llm_adapter import get_adapter
 
@@ -156,6 +158,41 @@ ENUM_FIELDS = {
 
 
 # 2. MODELS: Python classes representing database tables.
+class RequestTimestamp(TypeDecorator):
+    """Read ISO request timestamps from SQLite, treating malformed values as missing."""
+
+    impl = String(32)
+    cache_ok = True
+
+    def __init__(self, *, utc_aware=False):
+        super().__init__()
+        self.utc_aware = utc_aware
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.utcoffset() is not None:
+            value = value.astimezone(timezone.utc)
+        elif self.utc_aware:
+            raise ValueError("A first-start timestamp must include a UTC offset")
+        if not self.utc_aware:
+            value = value.replace(tzinfo=None)
+        return value.isoformat(sep=" ", timespec="microseconds")
+
+    def process_result_value(self, value, dialect):
+        if not isinstance(value, str) or len(value) < 19 or value[10] not in (" ", "T"):
+            return None
+        try:
+            timestamp = datetime.fromisoformat(value)
+            if timestamp.utcoffset() is not None:
+                timestamp = timestamp.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            return None
+        if self.utc_aware:
+            return timestamp if timestamp.utcoffset() is not None else None
+        return timestamp.replace(tzinfo=None)
+
+
 class SupportRequest(db.Model):
     """A support request for the Heat Shield cooling-centres service.
 
@@ -170,8 +207,9 @@ class SupportRequest(db.Model):
     area = db.Column(db.String(80), nullable=False)
     priority = db.Column(db.String(20), nullable=False, default="medium")
     status = db.Column(db.String(20), nullable=False, default="new")
-    created_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(RequestTimestamp(), nullable=False)
     updated_at = db.Column(db.DateTime, nullable=False)
+    first_started_at = db.Column(RequestTimestamp(utc_aware=True), nullable=True)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -181,11 +219,11 @@ class SupportRequest(db.Model):
         if self.updated_at is None:
             self.updated_at = now
 
-    def to_dict(self):
+    def to_dict(self, *, include_first_started_at=False):
         """Turn a database object into JSON-friendly data."""
         # Decrypt first (if encryption is enabled), then encode for safe display.
         raw_description = decrypt_field(self.description)
-        return {
+        data = {
             "id": self.id,
             "description": encode_for_output(raw_description),
             "category": self.category,
@@ -195,6 +233,11 @@ class SupportRequest(db.Model):
             "created_at": str(self.created_at),
             "updated_at": str(self.updated_at),
         }
+        if include_first_started_at:
+            data["first_started_at"] = (
+                self.first_started_at.isoformat() if self.first_started_at else None
+            )
+        return data
 
 
 class CoolingCentre(db.Model):
@@ -472,6 +515,12 @@ def health():
     return jsonify({"status": "ok"})
 
 
+def _serialize_request(record):
+    return record.to_dict(
+        include_first_started_at=request.args.get("include") == "first_started_at"
+    )
+
+
 # 4. READ: all requests, optionally filtered by a known field.
 @app.get("/api/requests")
 def list_requests():
@@ -490,7 +539,7 @@ def list_requests():
                 query = query.where(getattr(SupportRequest, field) == value)
 
     records = db.session.scalars(query.order_by(SupportRequest.id)).all()
-    return jsonify([record.to_dict() for record in records])
+    return jsonify([_serialize_request(record) for record in records])
 
 
 # 5. READ: one request by its ID, or return a 404 error.
@@ -499,7 +548,7 @@ def get_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Request not found"}), 404
-    return jsonify(record.to_dict())
+    return jsonify(_serialize_request(record))
 
 
 # Helper: validate an enumerated field against its allowed values.
@@ -519,6 +568,8 @@ def create_request():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Send a JSON object"}), 400
+    if "first_started_at" in data:
+        return jsonify({"error": "Cannot set first_started_at"}), 400
 
     # US04a: required fields must be present and non-empty.
     required = ("description", "category", "area")
@@ -586,7 +637,7 @@ def create_request():
     )
     db.session.add(record)
     db.session.commit()  # Save changes to SQLite.
-    return jsonify(record.to_dict()), 201
+    return jsonify(_serialize_request(record)), 201
 
 
 # 7. UPDATE: PATCH only the fields supplied in the request.
@@ -646,12 +697,18 @@ def update_request(request_id):
             cleaned_values[field_name] = sanitize_input(area_raw)
 
 
-    # Phase 2: Apply all validated changes.
-    for field_name, value in cleaned_values.items():
-        setattr(record, field_name, value)
-
-    # Keep the modification timestamp accurate.
-    record.updated_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    cleaned_values["updated_at"] = now
+    if cleaned_values.get("status") == "in progress":
+        # Test the previous status and timestamp in the same write that changes status.
+        # A concurrent or repeated PATCH cannot overwrite a recorded first start.
+        cleaned_values["first_started_at"] = case(
+            (
+                (SupportRequest.status == "new") & SupportRequest.first_started_at.is_(None),
+                literal(now, type_=SupportRequest.first_started_at.type),
+            ),
+            else_=SupportRequest.first_started_at,
+        )
 
     # US06: Record the authorised staff action.
     audit = AuditLog(
@@ -662,10 +719,23 @@ def update_request(request_id):
     )
 
     # Save the request update and audit record together.
-    db.session.add(audit)
-    db.session.commit()
+    try:
+        result = db.session.execute(
+            update(SupportRequest)
+            .where(SupportRequest.id == request_id)
+            .values(**cleaned_values)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 0:
+            db.session.rollback()
+            return jsonify({"error": "Request not found"}), 404
+        db.session.add(audit)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        raise
 
-    return jsonify(record.to_dict())
+    return jsonify(_serialize_request(record))
 
 
 
@@ -964,13 +1034,28 @@ def get_port():
     return port
 
 
+def init_db():
+    """Create missing tables and upgrade existing support requests in place."""
+    with db.engine.begin() as connection:
+        # Lock SQLite before checking the schema so concurrent upgrades serialize.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        db.metadata.create_all(connection)
+        columns = inspect(connection).get_columns("support_request")
+        if not any(column["name"] == "first_started_at" for column in columns):
+            connection.exec_driver_sql(
+                "ALTER TABLE support_request ADD COLUMN first_started_at VARCHAR(32)"
+            )
+
+
+@app.cli.command("init-db")
+def init_db_command():
+    """Initialise or upgrade the Flask database before serving requests."""
+    init_db()
+
+
 if __name__ == "__main__":
-    # Create the table if it does not already exist.
-    # Later: consider proper database migrations when changing the schema.
     with app.app_context():
-        db.create_all()
-        # US19 AC4: Ensure security audit tables exist.
-        db.create_all()
+        init_db()
 
     # US19 AC2: Disable debug mode in production to prevent stack trace exposure.
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"

@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
@@ -8,6 +9,7 @@ from django.test import Client
 from django.urls import reverse
 
 from app import CoolingCentre, SupportRequest, db
+from dashboard.views import _wait_minutes
 
 
 pytestmark = pytest.mark.django_db
@@ -24,9 +26,9 @@ def staff_browser(django_user_model):
 
 @pytest.fixture
 def flask_dashboard_api(client, monkeypatch):
-    def get(url, *, timeout):
+    def get(url, *, params, timeout):
         target = urlsplit(url)
-        response = client.get(target.path, query_string=target.query)
+        response = client.get(target.path, query_string=params or target.query)
         return Mock(status_code=response.status_code, **{"json.return_value": response.get_json()})
 
     monkeypatch.setattr("dashboard.views.requests.get", get)
@@ -106,15 +108,96 @@ def test_centres_show_capacity_reservations_and_status(staff_browser, flask_dash
     assert response.content.count(b">Closed</span>") == 2
 
 
-def test_empty_sections_and_waiting_time_fallback(staff_browser, flask_dashboard_api):
+def test_waiting_times_use_real_history_and_show_only_areas_with_new_requests(
+    staff_browser, flask_dashboard_api, client, staff_headers
+):
+    created = datetime(2025, 7, 1, 10, tzinfo=timezone.utc)
+
+    def add_request(area, status, minutes=None):
+        record = SupportRequest(
+            description="Sample request", area=area, category="welfare", status=status,
+            created_at=created,
+            first_started_at=None if minutes is None else created + timedelta(minutes=minutes),
+        )
+        db.session.add(record)
+        return record
+
+    pending = add_request("Bolton", "new")
+    add_request(" bolton ", "new")
+    add_request("Bury", "new")
+    add_request("Salford", "new")
+    for index, minutes in enumerate([0, 5, 10, 25, 1000]):
+        add_request("BOLTON", "in progress" if index == 0 else "completed", minutes)
+    for minutes in [5, 10, 15, 20]:
+        add_request("Bury", "completed", minutes)
+    for minutes in [1, 2, 3, 4, 5]:
+        add_request("Oldham", "in progress", minutes)
+    add_request("Bolton", "completed", -1)
+    add_request("Bolton", "completed")
+    corrupt_created = add_request("Bolton", "completed", 2)
+    corrupt_start = add_request("Bolton", "completed", 3)
+    db.session.flush()
+    db.session.connection().exec_driver_sql(
+        "UPDATE support_request SET created_at = ? WHERE id = ?", ("malformed", corrupt_created.id)
+    )
+    db.session.connection().exec_driver_sql(
+        "UPDATE support_request SET first_started_at = ? WHERE id = ?", ("malformed", corrupt_start.id)
+    )
+    db.session.commit()
+
+    url = reverse("dashboard:index")
+    response = staff_browser.get(url, {"area": "Salford", "status": "new"})
+    assert b'data-refresh-ready="true"' in response.content
+    assert len(response.context["requests_data"]) == 1
+    assert response.context["waiting_times"] == [
+        {"area": "Bolton", "pending": 2, "sample_size": 5, "minutes": 10},
+        {"area": "Bury", "pending": 1, "sample_size": 4, "minutes": None},
+        {"area": "Salford", "pending": 1, "sample_size": 0, "minutes": None},
+    ]
+    assert b'id="dashboard-waiting-times"' in response.content
+    assert b'<td data-label="Estimated wait">10 minutes</td>' in response.content
+    assert response.content.count(b'<td data-label="Estimated wait">Insufficient data</td>') == 2
+    assert b'<td data-label="Historical observations">5</td>' in response.content
+
+    add_request("Bolton", "completed", 12)
+    add_request("Bury", "completed", 0)
+    db.session.commit()
+    status_update = client.patch(
+        f"/api/requests/{pending.id}", json={"status": "completed"}, headers=staff_headers
+    )
+    assert status_update.status_code == 200
+    refreshed = staff_browser.get(url, {"area": "Salford", "status": "new"})
+    assert refreshed.context["waiting_times"][:2] == [
+        {"area": "Bolton", "pending": 1, "sample_size": 6, "minutes": 11},
+        {"area": "Bury", "pending": 1, "sample_size": 5, "minutes": 10},
+    ]
+    assert b'<td data-label="Estimated wait">11 minutes</td>' in refreshed.content
+
+
+@pytest.mark.parametrize("created, started, expected", [
+    ("2025-07-01 10:00:00", "2025-07-01T10:02:30+00:00", 2.5),
+    ("2025-07-01T11:00:00+01:00", "2025-07-01T10:00:00+00:00", 0),
+    ("2025-07-01T10:00:00Z", "2025-07-01T09:59:00Z", None),
+    ("2025-07-01T10:00:00Z", "2025-07-03T10:00:00Z", None),
+    ("2025-07-01", "2025-07-01T10:00:00Z", None),
+    ("2025-07-01T10:00:00Z", "2025-07-01T11:00:00", None),
+    ("invalid", "2025-07-01T10:00:00Z", None),
+    ("2025-07-01T10:00:00Z", None, None),
+    (None, "2025-07-01T10:00:00Z", None),
+])
+def test_wait_duration_validates_and_normalises_timestamps(created, started, expected):
+    now = datetime(2025, 7, 2, tzinfo=timezone.utc)
+    assert _wait_minutes({"created_at": created, "first_started_at": started}, now) == expected
+
+
+def test_empty_dashboard_sections(staff_browser, flask_dashboard_api):
     response = staff_browser.get(reverse("dashboard:index"))
 
     assert b' data-refresh-ready="true"' in response.content
     assert b"No support requests found." in response.content
     assert b"No centres found." in response.content
     assert b"Estimated waiting time for pending requests" in response.content
-    assert b"Not available." in response.content
-    assert b"does not record when service starts" in response.content
+    assert b"No requests are waiting to be processed." in response.content
 
 
 @pytest.mark.parametrize("payload", [
@@ -150,7 +233,7 @@ def test_invalid_capacity_data_does_not_render_occupancy(staff_browser, monkeypa
 
 
 def test_api_failure_distinguishes_unavailable_data_from_empty_results(staff_browser, monkeypatch):
-    def get(url, *, timeout):
+    def get(url, *, params, timeout):
         raise requests.Timeout()
 
     monkeypatch.setattr("dashboard.views.requests.get", get)
@@ -160,6 +243,7 @@ def test_api_failure_distinguishes_unavailable_data_from_empty_results(staff_bro
     assert b'data-refresh-ready="false"' in response.content
     assert b"Support demand data is unavailable." in response.content
     assert b"Centre occupancy data is unavailable." in response.content
+    assert b"Waiting-time data is unavailable." in response.content
 
 
 @pytest.mark.parametrize("authenticated", [False, True])
@@ -176,3 +260,4 @@ def test_resource_visibility_requires_dashboard_staff_access(django_user_model, 
 
     assert response.status_code == (403 if authenticated else 302)
     assert b'id="dashboard-demand"' not in response.content
+    assert b'id="dashboard-waiting-times"' not in response.content

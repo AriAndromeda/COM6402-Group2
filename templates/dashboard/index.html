@@ -524,8 +524,41 @@
                 </tbody>
             </table>
         </div>
-        <p class="section-note"><strong>Estimated waiting time for pending requests</strong> — Not available.
-            The system does not record when service starts or the queue and staffing history needed to predict a wait.</p>
+    </section>
+
+    <section aria-labelledby="waiting-times-heading">
+        <h2 id="waiting-times-heading">Estimated waiting time for pending requests</h2>
+        <p class="section-note">Estimates use the median time until staff first begin processing in each area.
+            They require at least {{ min_wait_observations }} historical observations and do not account for current
+            staffing or demand. They do not predict booking or service completion times.</p>
+        <div class="table-wrapper">
+            <table aria-labelledby="waiting-times-heading">
+                <thead>
+                    <tr>
+                        <th scope="col">Area</th>
+                        <th scope="col">Pending requests</th>
+                        <th scope="col">Estimated wait</th>
+                        <th scope="col">Historical observations</th>
+                    </tr>
+                </thead>
+                <tbody id="dashboard-waiting-times">
+                    {% if waiting_times_unavailable %}
+                    <tr><td colspan="4">Waiting-time data is unavailable.</td></tr>
+                    {% else %}
+                    {% for estimate in waiting_times %}
+                    <tr>
+                        <td data-label="Area">{{ estimate.area }}</td>
+                        <td data-label="Pending requests">{{ estimate.pending }}</td>
+                        <td data-label="Estimated wait">{% if estimate.minutes is None %}Insufficient data{% else %}{{ estimate.minutes|floatformat:"-1" }} minutes{% endif %}</td>
+                        <td data-label="Historical observations">{{ estimate.sample_size }}</td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="4">No requests are waiting to be processed.</td></tr>
+                    {% endfor %}
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
     </section>
 
     <!-- ====== US07b SEARCHABLE QUEUE ====== -->
