@@ -88,7 +88,7 @@
     });
     pauseButton.addEventListener("click", () => {
         paused = !paused;
-        pauseButton.setAttribute("aria-pressed", String(paused));
+        pauseButton.textContent = paused ? "Resume auto-refresh" : "Pause auto-refresh";
         schedule();
     });
     document.addEventListener("visibilitychange", schedule);

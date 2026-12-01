@@ -5,6 +5,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const script = fs.readFileSync(path.join(__dirname, "../dashboard/static/dashboard/refresh.js"), "utf8");
+const template = fs.readFileSync(path.join(__dirname, "../templates/dashboard/index.html"), "utf8");
+const pauseButtonMarkup = template.match(/<button\b([^>]*\bid="dashboard-pause"[^>]*)>([^<]*)<\/button>/);
 const regionIds = ["dashboard-metrics", "dashboard-requests", "dashboard-centres", "dashboard-updated"];
 
 function dashboardPage() {
@@ -30,6 +32,7 @@ function dashboardPage() {
     for (const id of [...regionIds, "dashboard-refresh-status", "dashboard-refresh", "dashboard-pause"]) {
         nodes.set(id, element(id, { textContent: regionIds.includes(id) ? "Previous data" : "" }));
     }
+    nodes.get("dashboard-pause").textContent = pauseButtonMarkup[2];
     nodes.set("main-content", element("main-content", { dataset: { refreshSeconds: "45" } }));
     const form = element("filters", { query: "draft edit", status: "new", priority: "high", area: "Bolton" });
     nodes.set(form.id, form);
@@ -131,16 +134,25 @@ test("aborts a stalled refresh, keeps stale data visible and recovers on retry",
 
 test("pauses and resumes automatic refresh", async () => {
     const page = dashboardPage();
-    page.click("dashboard-pause");
-    assert.equal(page.nodes.get("dashboard-pause").attributes["aria-pressed"], "true");
-    assert.deepEqual(page.delays(), []);
+    const pauseButton = page.nodes.get("dashboard-pause");
+    assert.doesNotMatch(pauseButtonMarkup[1], /\baria-pressed\b/);
+    assert.equal(pauseButton.textContent, "Pause auto-refresh");
+    assert.deepEqual(page.delays(), [refreshDelay]);
 
     page.click("dashboard-pause");
-    assert.equal(page.nodes.get("dashboard-pause").attributes["aria-pressed"], "false");
+    assert.equal(pauseButton.textContent, "Resume auto-refresh");
+    assert.equal(pauseButton.attributes["aria-pressed"], undefined);
+    assert.deepEqual(page.delays(), []);
+    assert.equal(page.requests.length, 0);
+
+    page.click("dashboard-pause");
+    assert.equal(pauseButton.textContent, "Pause auto-refresh");
+    assert.equal(pauseButton.attributes["aria-pressed"], undefined);
     const refresh = page.runTimer(refreshDelay);
     assert.equal(page.requests.length, 1);
     page.requests[0].resolve(successfulResponse);
     await refresh;
+    assert.deepEqual(page.delays(), [refreshDelay]);
 });
 
 for (const [name, response] of [
