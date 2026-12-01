@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+from html import unescape
 from urllib.parse import urlencode
 
 import requests
@@ -17,6 +18,7 @@ from django.views.decorators.http import require_safe
 
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
+OUTSTANDING_REQUEST_STATUSES = ("new", "in progress")
 
 # Base URL for the Flask backend API (readable via DJANGO_FLASK_API_URL env var).
 API_BASE = os.environ.get(
@@ -64,6 +66,72 @@ def _apply_search(requests_data, query):
     ]
 
 
+def _get_request_list(path):
+    rows = _get_json(path)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
+        for row in rows
+    ):
+        return None
+    return rows
+
+
+def _support_demand(rows):
+    """Count the full queue by case-insensitive area and request category."""
+    groups = {}
+    for row in rows:
+        area = row.get("area")
+        category = row.get("category")
+        status = row.get("status")
+        # The API HTML-encodes areas. Decode once and let Django escape on render.
+        area = unescape(area).strip() if isinstance(area, str) else ""
+        if (
+            not area
+            or not isinstance(category, str) or not category.strip()
+            or status not in ALLOWED_REQUEST_STATUSES
+        ):
+            return None
+
+        category = category.strip()
+        key = (area.casefold(), category)
+        group = groups.setdefault(
+            key, {"area": area, "category": category, "total": 0, "outstanding": 0}
+        )
+        group["total"] += 1
+        group["outstanding"] += status in OUTSTANDING_REQUEST_STATUSES
+    return [groups[key] for key in sorted(groups)]
+
+
+def _centre_occupancy(rows):
+    if not isinstance(rows, list):
+        return None
+
+    centres = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        capacity = row.get("capacity")
+        available = row.get("spaces_available")
+        if (
+            type(capacity) is not int or capacity <= 0
+            or type(available) is not int or not 0 <= available <= capacity
+        ):
+            return None
+
+        occupied = capacity - available
+        status = row.get("status")
+        status = status.casefold() if isinstance(status, str) else ""
+        if status == "open" and available == 0:
+            status = "full"
+        centres.append({
+            **row,
+            "status": status if status in ("open", "full", "closed") else "unknown",
+            "occupied": occupied,
+            "utilisation_pct": round(occupied / capacity * 100, 1),
+        })
+    return centres
+
+
 def _dashboard_refresh_seconds():
     value = settings.DASHBOARD_REFRESH_SECONDS
     if type(value) is int or isinstance(value, str):
@@ -98,9 +166,10 @@ def index(request):
         for value in (status, priority, area, search_query)
     )
     # Metrics stay based on the full queue (US07a behaviour).
-    all_requests = _get_json("/requests")
-    data_unavailable = not isinstance(all_requests, list)
-    if data_unavailable:
+    all_requests = _get_request_list("/requests")
+    demand = None if all_requests is None else _support_demand(all_requests)
+    data_unavailable = demand is None
+    if all_requests is None:
         all_requests = []
 
     # Queue: reuse the full list when no Flask filters are set (avoid a second fetch).
@@ -110,8 +179,8 @@ def index(request):
     )
     if api_filters:
         queue_path = _requests_path(status=status, priority=priority, area=area)
-        requests_data = _get_json(queue_path)
-        if not isinstance(requests_data, list):
+        requests_data = _get_request_list(queue_path)
+        if requests_data is None:
             data_unavailable = True
             requests_data = []
     else:
@@ -130,37 +199,17 @@ def index(request):
     outstanding_count = new_count + in_progress_count
 
     # Fetch cooling centres from Flask API.
-    centres_data = _get_json("/centres")
-    if not isinstance(centres_data, list):
+    centres = _centre_occupancy(_get_json("/centres"))
+    centres_unavailable = centres is None
+    if centres_unavailable:
         data_unavailable = True
-        centres_data = []
+        centres = []
 
-    # Build centre availability list with capacity info.
-    centres = []
-    total_capacity = 0
-    total_available = 0
-    for c in centres_data:
-        capacity = c.get("capacity", 0)
-        available = c.get("spaces_available", 0)
-        used = capacity - available
-        utilisation = (used / capacity * 100) if capacity > 0 else 0
-        total_capacity += capacity
-        total_available += available
-        centres.append({
-            "id": c.get("id"),
-            "name": c.get("name", ""),
-            "area": c.get("area", ""),
-            "capacity": capacity,
-            "spaces_available": available,
-            "opening_hours": c.get("opening_hours", ""),
-            "status": c.get("status", ""),
-            "utilisation_pct": round(utilisation, 1),
-        })
-
-    # Compute overall utilisation percentage.
-    total_used = total_capacity - total_available
+    total_capacity = sum(centre["capacity"] for centre in centres)
+    total_available = sum(centre["spaces_available"] for centre in centres)
+    total_occupied = total_capacity - total_available
     overall_utilisation = (
-        round((total_used / total_capacity * 100), 1) if total_capacity > 0 else 0.0
+        round((total_occupied / total_capacity * 100), 1) if total_capacity > 0 else 0.0
     )
 
     context = {
@@ -170,8 +219,12 @@ def index(request):
         "in_progress_count": in_progress_count,
         "completed_count": completed_count,
         "requests_data": requests_data,
+        "demand": demand,
+        "demand_unavailable": demand is None,
         "centres": centres,
+        "centres_unavailable": centres_unavailable,
         "total_capacity": total_capacity,
+        "total_occupied": total_occupied,
         "total_available": total_available,
         "overall_utilisation_pct": overall_utilisation,
         "refresh_seconds": _dashboard_refresh_seconds(),

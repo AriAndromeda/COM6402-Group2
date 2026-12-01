@@ -3,7 +3,7 @@
     const status = document.getElementById("dashboard-refresh-status");
     const refreshButton = document.getElementById("dashboard-refresh");
     const pauseButton = document.getElementById("dashboard-pause");
-    const regionIds = ["dashboard-metrics", "dashboard-requests", "dashboard-centres", "dashboard-updated"];
+    const regionIds = ["dashboard-metrics", "dashboard-demand", "dashboard-requests", "dashboard-centres", "dashboard-updated"];
     const delay = Number(dashboard.dataset.refreshSeconds) * 1000;
     const requestTimeout = 10_000;
     let timer;

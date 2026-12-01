@@ -186,6 +186,10 @@
             margin-bottom: 2rem;
         }
 
+        .section-note {
+            margin-bottom: 0.75rem;
+        }
+
         table {
             width: 100%;
             border-collapse: collapse;
@@ -489,6 +493,41 @@
         </div>
     </div>
 
+    <section aria-labelledby="support-demand-heading">
+        <h2 id="support-demand-heading">Support demand by area and category</h2>
+        <p class="section-note">Counts cover all requests. Outstanding includes new and in-progress requests.</p>
+        <div class="table-wrapper">
+            <table aria-labelledby="support-demand-heading">
+                <thead>
+                    <tr>
+                        <th scope="col">Area</th>
+                        <th scope="col">Category</th>
+                        <th scope="col">Total requests</th>
+                        <th scope="col">Outstanding requests</th>
+                    </tr>
+                </thead>
+                <tbody id="dashboard-demand">
+                    {% if demand_unavailable %}
+                    <tr><td colspan="4">Support demand data is unavailable.</td></tr>
+                    {% else %}
+                    {% for group in demand %}
+                    <tr>
+                        <td data-label="Area">{{ group.area }}</td>
+                        <td data-label="Category">{{ group.category }}</td>
+                        <td data-label="Total requests">{{ group.total }}</td>
+                        <td data-label="Outstanding requests">{{ group.outstanding }}</td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="4">No support requests found.</td></tr>
+                    {% endfor %}
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
+        <p class="section-note"><strong>Estimated waiting time for pending requests</strong> — Not available.
+            The system does not record when service starts or the queue and staffing history needed to predict a wait.</p>
+    </section>
+
     <!-- ====== US07b SEARCHABLE QUEUE ====== -->
     <div class="filter-panel">
         <h2>Searchable Support Queue</h2>
@@ -586,6 +625,7 @@
 
     <!-- ====== CENTRE AVAILABILITY ====== -->
     <h2>Centres</h2>
+    <p class="section-note">Occupancy reflects reserved capacity. Available spaces at closed centres cannot be booked.</p>
     <div class="table-wrapper">
         <table id="centres-table">
             <thead>
@@ -595,8 +635,9 @@
                     <th id="th-status">Status</th>
                     <th id="th-hours">Opening Hours</th>
                     <th id="th-capacity">Total Capacity</th>
+                    <th id="th-occupied">Spaces Occupied</th>
                     <th id="th-available">Spaces Available</th>
-                    <th id="th-utilisation">Utilisation</th>
+                    <th id="th-utilisation">Occupancy</th>
                 </tr>
             </thead>
             <tbody id="dashboard-centres">
@@ -606,33 +647,41 @@
                     <td data-label="Area">{{ c.area }}</td>
                     <td data-label="Status">
                         {% if c.status == "open" %}
-                            <span class="badge badge-open" role="status" aria-label="Centre status: open">{{ c.status }}</span>
+                            <span class="badge badge-open">Open</span>
+                        {% elif c.status == "full" %}
+                            <span class="badge badge-closed">Full</span>
+                        {% elif c.status == "closed" %}
+                            <span class="badge badge-closed">Closed</span>
                         {% else %}
-                            <span class="badge badge-closed" role="status" aria-label="Centre status: closed">{{ c.status }}</span>
+                            <span>Unknown</span>
                         {% endif %}
                     </td>
                     <td data-label="Hours">{{ c.opening_hours }}</td>
                     <td data-label="Capacity">{{ c.capacity }}</td>
+                    <td data-label="Occupied">{{ c.occupied }}</td>
                     <td data-label="Available">{{ c.spaces_available }}</td>
-                    <td data-label="Utilisation">
-                        <div class="capacity-bar" role="progressbar" aria-valuenow="{{ c.utilisation_pct }}" aria-valuemin="0" aria-valuemax="100" aria-label="Utilisation: {{ c.utilisation_pct }}%">
+                    <td data-label="Occupancy">
+                        <div class="capacity-bar" role="meter" aria-valuenow="{{ c.utilisation_pct|stringformat:'s' }}" aria-valuemin="0" aria-valuemax="100" aria-label="Occupancy">
                             <div class="capacity-fill {% if c.utilisation_pct >= 75 %}fill-high{% elif c.utilisation_pct >= 40 %}fill-medium{% else %}fill-low{% endif %}"
-                                 style="width: calc({{ c.utilisation_pct }}% - 2.5ch)" aria-hidden="true"></div>
-                            <span class="capacity-pct" aria-hidden="true">{{ c.utilisation_pct }}</span>
+                                 style="width: calc({{ c.utilisation_pct|stringformat:'s' }}% - 2.5ch)" aria-hidden="true"></div>
+                            <span class="capacity-pct" aria-hidden="true">{{ c.utilisation_pct }}%</span>
                         </div>
                     </td>
                 </tr>
                 {% empty %}
-                <tr><td colspan="7" style="text-align:center; color:#a0aec0;">No centres found.</td></tr>
+                <tr><td colspan="8">{% if centres_unavailable %}Centre occupancy data is unavailable.{% else %}No centres found.{% endif %}</td></tr>
                 {% endfor %}
 
                 <!-- Summary row -->
+                {% if centres %}
                 <tr class="summary-row">
                     <td colspan="4" headers="th-name th-area th-status th-hours"><strong>Total</strong></td>
                     <td headers="th-capacity">{{ total_capacity }}</td>
+                    <td headers="th-occupied">{{ total_occupied }}</td>
                     <td headers="th-available">{{ total_available }}</td>
                     <td headers="th-utilisation">{{ overall_utilisation_pct }}%</td>
                 </tr>
+                {% endif %}
             </tbody>
         </table>
     </div>
