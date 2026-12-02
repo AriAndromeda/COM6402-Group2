@@ -7,7 +7,11 @@ import pytest
 
 from app import SupportRequest, db
 from llm_adapter import LlmAdapter, LlmConfig, get_adapter
-from triage import generate_triage_draft
+from triage import (
+    _parse_triage_json,
+    generate_triage_draft,
+    mock_triage_completion_text,
+)
 
 
 def _create_request(
@@ -253,6 +257,126 @@ class TestTriageDraftHelper:
         assert draft["provider"] == "mock"
         assert draft["simulated"] is True
         assert draft["draft"] is True
+
+    def test_default_category_and_priority_when_fallback_invalid(self):
+        """No keyword cues + invalid stored category/priority → safe defaults."""
+        adapter = MagicMock(spec=LlmAdapter)
+        adapter.generate.return_value = {
+            "provider": "mock",
+            "mode": "mock",
+            "model": "mock",
+            "simulated": True,
+            "is_live": False,
+            "text": "not-json",
+        }
+        draft = generate_triage_draft(
+            {
+                "description": (
+                    "General note with enough detail but no category keywords"
+                ),
+                "category": "unknown-bucket",
+                "area": "Bolton",
+                "priority": "not-a-priority",
+            },
+            adapter=adapter,
+        )
+        assert draft["generation_path"] == "llm_adapter_structured_fallback"
+        assert draft["category"] == "welfare"
+        assert draft["priority"] == "medium"
+
+    def test_not_urgent_with_critical_fallback_stays_medium(self):
+        adapter = MagicMock(spec=LlmAdapter)
+        adapter.generate.return_value = {
+            "provider": "mock",
+            "mode": "mock",
+            "model": "mock",
+            "simulated": True,
+            "is_live": False,
+            "text": "not-json",
+        }
+        draft = generate_triage_draft(
+            {
+                "description": (
+                    "Resident needs follow-up and this is not urgent at all"
+                ),
+                "category": "welfare",
+                "area": "Bolton",
+                "priority": "critical",
+            },
+            adapter=adapter,
+        )
+        assert draft["priority"] == "medium"
+
+    def test_mock_completion_handles_incomplete_prompt_fields(self):
+        prompt = (
+            "HEATSHIELD_TRIAGE_JSON\n"
+            "Description: hi\n"
+            "Category: \n"
+            "Area: \n"
+            "Priority: \n"
+        )
+        raw = mock_triage_completion_text(prompt)
+        data = __import__("json").loads(raw)
+        assert "Incomplete" in data["summary"] or "incomplete" in data["rationale"].lower()
+        assert data["category"] == "welfare"
+        assert data["priority"] == "medium"
+
+    def test_parse_triage_json_rejects_bad_shapes(self):
+        assert _parse_triage_json("") is None
+        assert _parse_triage_json("   ") is None
+        assert _parse_triage_json("[1, 2, 3]") is None
+        assert (
+            _parse_triage_json(
+                '{"summary":"x","category":"cooling","priority":"high",'
+                '"rationale":"","support_option":"Offer cooling"}'
+            )
+            is None
+        )
+        assert (
+            _parse_triage_json(
+                '{"summary":"x","category":"not-real","priority":"high",'
+                '"rationale":"r","support_option":"Offer cooling"}'
+            )
+            is None
+        )
+
+    def test_parse_triage_json_accepts_fenced_block(self):
+        fenced = (
+            "```json\n"
+            '{"summary":"Heat case","category":"cooling","priority":"high",'
+            '"rationale":"heat cues","support_option":"Offer cooling centre"}\n'
+            "```"
+        )
+        parsed = _parse_triage_json(fenced)
+        assert parsed is not None
+        assert parsed["category"] == "cooling"
+        assert parsed["priority"] == "high"
+
+    def test_adapter_fallback_reason_is_surfaced(self):
+        adapter = MagicMock(spec=LlmAdapter)
+        adapter.generate.return_value = {
+            "provider": "mock",
+            "mode": "mock",
+            "model": "mock",
+            "simulated": True,
+            "is_live": False,
+            "fallback_reason": "provider_timeout",
+            "text": (
+                '{"summary":"Heat case","category":"cooling","priority":"medium",'
+                '"rationale":"enough detail","support_option":"Offer cooling"}'
+            ),
+        }
+        draft = generate_triage_draft(
+            {
+                "description": "Needs a cooling centre place during hot weather",
+                "category": "cooling",
+                "area": "Bolton",
+                "priority": "medium",
+            },
+            adapter=adapter,
+        )
+        assert draft["fallback_reason"] == "provider_timeout"
+        assert draft["generation_path"] == "llm_adapter_json"
 
 
 class TestTriageEndpoint:
