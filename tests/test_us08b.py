@@ -275,6 +275,61 @@ class TestDraftIsolation:
         assert second_changed is None
         assert second.status == "rejected"
 
+    def test_repeat_reject_is_idempotent(self, client, staff_headers):
+        """Rejecting an already-rejected draft reports changed=false."""
+        row = _create_request()
+        triage = client.post(
+            f"/api/requests/{row.id}/triage",
+            headers=staff_headers,
+        ).get_json()
+        draft_id = triage["draft_id"]
+
+        first = client.post(
+            f"/api/triage-drafts/{draft_id}/reject",
+            headers=staff_headers,
+        )
+        assert first.status_code == 200
+        assert first.get_json()["changed"] is True
+
+        second = client.post(
+            f"/api/triage-drafts/{draft_id}/reject",
+            headers=staff_headers,
+        )
+        assert second.status_code == 200
+        body = second.get_json()
+        assert body["changed"] is False
+        assert body["status"] == "rejected"
+        assert body["applied"] is False
+
+    def test_list_drafts_unknown_request_returns_404(
+        self, client, staff_headers
+    ):
+        resp = client.get(
+            "/api/requests/99999/triage/drafts",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 404
+        assert "not found" in resp.get_json()["error"].lower()
+
+    def test_missing_fields_handles_invalid_json(self, client, staff_headers):
+        """Corrupt missing_fields_json must not break draft serialisation."""
+        row = _create_request()
+        triage = client.post(
+            f"/api/requests/{row.id}/triage",
+            headers=staff_headers,
+        ).get_json()
+        draft = db.session.get(TriageDraft, triage["draft_id"])
+        draft.missing_fields_json = "{not-json"
+        db.session.commit()
+
+        assert draft.missing_fields == []
+        payload = draft.to_dict()
+        assert payload["missing_fields"] == []
+
+        draft.missing_fields_json = '{"not": "a list"}'
+        db.session.commit()
+        assert draft.missing_fields == []
+
 
 @pytest.fixture
 def us08b_file_db(tmp_path):
