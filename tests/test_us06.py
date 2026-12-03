@@ -14,7 +14,7 @@ from app import (
 )
 
 
-def test_unauthenticated_user_cannot_update_request(client: FlaskClient):
+def test_unauthenticated_user_cannot_update_request(client: FlaskClient, staff_headers):
     """Unauthenticated users must not modify support requests."""
 
     # Create a request as test setup
@@ -38,12 +38,12 @@ def test_unauthenticated_user_cannot_update_request(client: FlaskClient):
     assert response.status_code == 401
 
     # Verify the original record remains unchanged
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "medium"
 
-def test_authorised_staff_can_update_request(client: FlaskClient):
+def test_authorised_staff_can_update_request(client: FlaskClient, staff_headers):
     """Authenticated staff can update support requests."""
 
     # Create a support request for testing
@@ -85,12 +85,12 @@ def test_authorised_staff_can_update_request(client: FlaskClient):
     assert response.json["priority"] == "high"
 
     # Verify the change was saved
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "high"
 
-def test_user_without_permission_cannot_update_request(client: FlaskClient):
+def test_user_without_permission_cannot_update_request(client: FlaskClient, staff_headers):
     """Authenticated users without permission must be rejected."""
 
     # Create a support request
@@ -132,7 +132,7 @@ def test_user_without_permission_cannot_update_request(client: FlaskClient):
     assert response.status_code == 403
 
     # Verify the original data remains unchanged
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "medium"
@@ -144,7 +144,11 @@ def test_user_without_permission_cannot_update_request(client: FlaskClient):
     "credential_type",
     ["invalid", "inactive"]
 )
-def test_invalid_or_inactive_credentials(client: FlaskClient, credential_type: Literal['invalid'] | Literal['inactive']):
+def test_invalid_or_inactive_credentials(
+    client: FlaskClient,
+    staff_headers,
+    credential_type: Literal['invalid'] | Literal['inactive'],
+):
     """Invalid and inactive staff credentials must be rejected."""
 
     # Create a support request
@@ -190,7 +194,7 @@ def test_invalid_or_inactive_credentials(client: FlaskClient, credential_type: L
     assert response.status_code == 401
 
     # Confirm the rejected change was not saved
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "medium"
@@ -199,28 +203,25 @@ def test_unauthenticated_user_cannot_create_booking(client, staff_headers):
     """Unauthenticated users must not create bookings."""
 
     # Create a support request for the test
-    response = client.post(
-    "/api/centres",
-    json={
-        "name": "Bolton Community Centre",
+    response = client.post("/api/requests", json={
+        "description": "Cooling assistance needed",
+        "category": "cooling",
         "area": "Bolton",
-        "capacity": 10,
-        "status": "open"
-    },
-    headers=staff_headers
-)
+    })
     assert response.status_code == 201
     request_id = response.json["id"]
 
     # Create a cooling centre with available spaces
-    response = client.post("/api/centres", json={
-        "name": "Bolton Community Centre",
-        "area": "Bolton",
-        "capacity": 10,
-        "status": "open"
-    },
-    headers=staff_headers
-)
+    response = client.post(
+        "/api/centres",
+        json={
+            "name": "Bolton Community Centre",
+            "area": "Bolton",
+            "capacity": 10,
+            "status": "open",
+        },
+        headers=staff_headers,
+    )
     assert response.status_code == 201
     centre_id = response.json["id"]
 
@@ -237,7 +238,7 @@ def test_unauthenticated_user_cannot_create_booking(client, staff_headers):
     assert response.status_code == 401
 
     # Confirm capacity remains unchanged
-    centre = client.get(f"/api/centres/{centre_id}")
+    centre = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
 
     assert centre.status_code == 200
     assert centre.json["spaces_available"] == 10
@@ -309,13 +310,13 @@ def test_authorised_staff_can_create_booking(client, staff_headers):
 
     # Verify that the booking was persisted
     booking_id = response.json["id"]
-    saved_booking = client.get(f"/api/bookings/{booking_id}")
+    saved_booking = client.get(f"/api/bookings/{booking_id}", headers=staff_headers)
 
     assert saved_booking.status_code == 200
     assert saved_booking.json["id"] == booking_id
 
     # Verify the centre's remaining capacity
-    centre = client.get(f"/api/centres/{centre_id}")
+    centre = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
 
     assert centre.status_code == 200
     assert centre.json["spaces_available"] == 8
@@ -462,7 +463,7 @@ def test_successful_booking_creates_audit_record(client, staff_headers):
     assert audit.timestamp is not None
 
     # Verify the centre's remaining capacity
-    centre = client.get(f"/api/centres/{centre_id}")
+    centre = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
 
     assert centre.status_code == 200
     assert centre.json["spaces_available"] == 8
@@ -541,12 +542,12 @@ def test_rejected_booking_does_not_create_audit_record(client, staff_headers):
     assert len(audit_records) == 0
 
     # Available capacity must remain unchanged
-    centre = client.get(f"/api/centres/{centre_id}")
+    centre = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
 
     assert centre.status_code == 200
     assert centre.json["spaces_available"] == 10
 
-def test_unauthenticated_user_cannot_delete_request(client):
+def test_unauthenticated_user_cannot_delete_request(client, staff_headers):
     """Unauthenticated users must not delete support requests."""
 
     response = client.post("/api/requests", json={
@@ -563,12 +564,12 @@ def test_unauthenticated_user_cannot_delete_request(client):
     assert response.status_code == 401
 
     # Confirm that the request still exists.
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
 
 
-def test_successful_deletion_creates_audit_record(client):
+def test_successful_deletion_creates_audit_record(client, staff_headers):
     """Authorised deletion must create an audit record."""
 
     # Create a support request
@@ -608,7 +609,7 @@ def test_successful_deletion_creates_audit_record(client):
     assert response.status_code == 204
 
     # Confirm the request has been deleted
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
     assert record.status_code == 404
 
     # Confirm an audit record was created
@@ -626,7 +627,7 @@ def test_successful_deletion_creates_audit_record(client):
     assert audit.resource_id == request_id
     assert audit.timestamp is not None
 
-def test_unauthenticated_user_cannot_create_centre(client):
+def test_unauthenticated_user_cannot_create_centre(client, staff_headers):
     """Unauthenticated users cannot register cooling centres."""
 
     response = client.post(
@@ -641,7 +642,7 @@ def test_unauthenticated_user_cannot_create_centre(client):
 
     assert response.status_code == 401
 
-    centres = client.get("/api/centres")
+    centres = client.get("/api/centres", headers=staff_headers)
 
     assert centres.status_code == 200
     assert centres.json == []
@@ -739,7 +740,7 @@ def test_audit_failure_rolls_back_request_update(
     db.session.rollback()
 
     # Confirm the original request was not modified
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "medium"
@@ -841,7 +842,7 @@ def test_provision_staff_rejects_duplicate_username(client):
 
 
 
-def test_provisioned_staff_token_authorises_request_update(client):
+def test_provisioned_staff_token_authorises_request_update(client, staff_headers):
     """A provisioned staff token must permit authorised updates."""
 
     # Create a support request
@@ -874,14 +875,14 @@ def test_provisioned_staff_token_authorises_request_update(client):
     assert response.json["priority"] == "high"
 
     # Verify that the update was persisted
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "high"
 
 
 
-def test_deactivated_staff_token_cannot_update_request(client):
+def test_deactivated_staff_token_cannot_update_request(client, staff_headers):
     """Deactivated staff credentials must no longer authorise changes."""
 
     # Create a support request
@@ -925,7 +926,7 @@ def test_deactivated_staff_token_cannot_update_request(client):
     assert response.status_code == 401
 
     # Confirm the request remains unchanged
-    record = client.get(f"/api/requests/{request_id}")
+    record = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert record.status_code == 200
     assert record.json["priority"] == "medium"

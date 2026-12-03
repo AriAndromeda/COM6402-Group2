@@ -22,13 +22,14 @@ A staff dashboard for managing cooling-centre support requests. The application 
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/api/health` | GET | Health check – returns `{"status": "ok"}` |
-| `/api/requests` | GET | List all support requests (filterable by `category`, `area`, `priority`, `status`) |
-| `/api/requests/<id>` | GET / PATCH / DELETE | Get, update, or delete a single request |
-| `/api/centres` | GET / POST | List centres or create a new one |
-| `/api/centres/<id>` | GET | Get a single centre |
-| `/api/bookings` | POST | Book spaces at a centre (reduces `spaces_available`) |
-| `/api/bookings/<id>` | GET | Get a booking by ID |
+| `/api/health` | GET | Health check – returns `{"status": "ok"}` (public) |
+| `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`) |
+| `/api/requests` | POST | Public create of a support request |
+| `/api/requests/<id>` | GET / PATCH / DELETE | Staff-only get/update/delete of a single request |
+| `/api/centres` | GET / POST | Staff-only list or create centres |
+| `/api/centres/<id>` | GET | Staff-only get of a single centre |
+| `/api/bookings` | POST | Staff-only book spaces at a centre (reduces `spaces_available`) |
+| `/api/bookings/<id>` | GET | Staff-only get of a booking by ID |
 | `/api/llm/status` | GET | LLM adapter status (provider/mode; never returns API keys) |
 | `/api/llm/generate` | POST | Staff-only advice generation via mock or OpenAI-compatible provider |
 | `/api/requests/<id>/triage` | POST | Staff-only AI triage **draft** (persisted separately; does not auto-apply) |
@@ -200,7 +201,7 @@ Tests use an in-memory SQLite database for the Flask side and mocked HTTP respon
 
 ## Notes
 
-- **Authentication** – Protected Flask API operations require US06 staff Bearer tokens. Django dashboard access requires membership in the `Heat Shield Staff` group.
+- **Authentication** – Flask **read** routes for requests, centres and bookings require US06 staff Bearer tokens (as do writes except public `POST /api/requests`). Django dashboard staff pages send the per-user `HEATSHIELD_API_TOKEN_<USERNAME>` when calling Flask. Dashboard UI access still requires membership in the `Heat Shield Staff` group.
 - **Data persistence** – Both services use SQLite databases (`heatshield.db` for Flask, `db.sqlite3` for Django). These are ignored in `.gitignore`.
 - **Port fallback** – If port 5000 is occupied by another application, `start.sh` automatically starts Flask on port 5001 and updates the Django API URL accordingly.
 - **Security (US19)** – User strings are trimmed; SQL injection is blocked by parameterised queries and enum validation. API JSON returns plain text (Django templates HTML-escape on render). Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
@@ -226,10 +227,11 @@ authorisation and audit logging for protected API operations.
 
 The following operations require an authorised staff account:
 
+- GET `/api/requests` and GET `/api/requests/<id>`
 - PATCH `/api/requests/<id>`
 - DELETE `/api/requests/<id>`
-- POST `/api/centres`
-- POST `/api/bookings`
+- GET/POST `/api/centres` and GET `/api/centres/<id>`
+- POST `/api/bookings` and GET `/api/bookings/<id>`
 
 Supported roles are `staff` and `supervisor`.
 

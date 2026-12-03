@@ -25,11 +25,25 @@ def staff_browser(django_user_model):
 
 
 @pytest.fixture
-def flask_dashboard_api(client, monkeypatch):
-    def get(url, *, params, timeout):
+def flask_dashboard_api(client, staff_headers, monkeypatch):
+    """Bridge Django dashboard GETs to Flask with the shared staff token."""
+    token = staff_headers["Authorization"].split(" ", 1)[1]
+    monkeypatch.setattr(
+        "dashboard.views.get_staff_api_token",
+        lambda user: token,
+    )
+
+    def get(url, *, params=None, headers=None, timeout=None):
         target = urlsplit(url)
-        response = client.get(target.path, query_string=params or target.query)
-        return Mock(status_code=response.status_code, **{"json.return_value": response.get_json()})
+        response = client.get(
+            target.path,
+            query_string=params or target.query,
+            headers=headers or {},
+        )
+        return Mock(
+            status_code=response.status_code,
+            **{"json.return_value": response.get_json()},
+        )
 
     monkeypatch.setattr("dashboard.views.requests.get", get)
 
@@ -109,7 +123,7 @@ def test_centres_show_capacity_reservations_and_status(staff_browser, flask_dash
 
 
 def test_plain_text_api_areas_group_without_decoding_and_render_safely(
-    staff_browser, flask_dashboard_api, client
+    staff_browser, flask_dashboard_api, client, staff_headers
 ):
     plain_area = "St John's & <North>"
     literal_area = "St John's &amp; <North>"
@@ -122,7 +136,7 @@ def test_plain_text_api_areas_group_without_decoding_and_render_safely(
         assert response.json["area"] == area.strip()
         assert response.json["description"] == description
 
-    api_rows = client.get("/api/requests").json
+    api_rows = client.get("/api/requests", headers=staff_headers).json
     assert [row["area"] for row in api_rows] == [plain_area, plain_area.upper(), literal_area]
     assert all(row["description"] == description for row in api_rows)
 
@@ -248,7 +262,10 @@ def test_empty_dashboard_sections(staff_browser, flask_dashboard_api):
     [{"id": 1, "area": "Bolton", "category": "cooling", "status": "unknown"}],
 ])
 def test_invalid_request_data_does_not_render_misleading_counts(staff_browser, monkeypatch, payload):
-    monkeypatch.setattr("dashboard.views._get_json", lambda path: payload if path == "/requests" else [])
+    monkeypatch.setattr(
+        "dashboard.views._get_json",
+        lambda path, **_kwargs: payload if path == "/requests" else [],
+    )
 
     response = staff_browser.get(reverse("dashboard:index"))
 
@@ -261,7 +278,10 @@ def test_invalid_request_data_does_not_render_misleading_counts(staff_browser, m
 @pytest.mark.parametrize("capacity, available", [(10, 11), (10, -1), (0, 0), ("10", 2), (10, True)])
 def test_invalid_capacity_data_does_not_render_occupancy(staff_browser, monkeypatch, capacity, available):
     centres = [{"capacity": capacity, "spaces_available": available, "status": "open"}]
-    monkeypatch.setattr("dashboard.views._get_json", lambda path: centres if path == "/centres" else [])
+    monkeypatch.setattr(
+        "dashboard.views._get_json",
+        lambda path, **_kwargs: centres if path == "/centres" else [],
+    )
 
     response = staff_browser.get(reverse("dashboard:index"))
 
@@ -272,7 +292,7 @@ def test_invalid_capacity_data_does_not_render_occupancy(staff_browser, monkeypa
 
 
 def test_api_failure_distinguishes_unavailable_data_from_empty_results(staff_browser, monkeypatch):
-    def get(url, *, params, timeout):
+    def get(url, *, params=None, headers=None, timeout=None):
         raise requests.Timeout()
 
     monkeypatch.setattr("dashboard.views.requests.get", get)
@@ -287,7 +307,7 @@ def test_api_failure_distinguishes_unavailable_data_from_empty_results(staff_bro
 
 @pytest.mark.parametrize("authenticated", [False, True])
 def test_resource_visibility_requires_dashboard_staff_access(django_user_model, monkeypatch, authenticated):
-    def unexpected_fetch(path):
+    def unexpected_fetch(path, **_kwargs):
         pytest.fail("The dashboard fetched data for an unauthorised user")
 
     monkeypatch.setattr("dashboard.views._get_json", unexpected_fetch)

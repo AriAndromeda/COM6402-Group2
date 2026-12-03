@@ -62,13 +62,31 @@ def public_home(request):
     return render(request, "dashboard/public_account.html")
 
 
-def _get_json(path):
-    """Fetch JSON from the Flask API, or return None on failure."""
+def _get_json(path, *, token=None):
+    """Fetch JSON from the Flask API, or return None on failure.
+
+    Staff read routes require a Bearer token (GDPR / production).
+    """
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
         params = {"include": "first_started_at"} if path == "/requests" else None
-        resp = requests.get(f"{API_BASE}{path}", params=params, timeout=5)
+        resp = requests.get(
+            f"{API_BASE}{path}",
+            params=params,
+            headers=headers or None,
+            timeout=5,
+        )
         if resp.status_code == 200:
             return resp.json()
+        if resp.status_code in (401, 403):
+            logger.warning(
+                "Flask API denied %s%s (status %s)",
+                API_BASE,
+                path,
+                resp.status_code,
+            )
     except (requests.RequestException, ValueError):
         logger.warning("Flask API unreachable at %s%s", API_BASE, path)
     return None
@@ -102,8 +120,8 @@ def _apply_search(requests_data, query):
     ]
 
 
-def _get_request_list(path):
-    rows = _get_json(path)
+def _get_request_list(path, *, token=None):
+    rows = _get_json(path, token=token)
     if not isinstance(rows, list) or any(
         not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
         for row in rows
@@ -256,7 +274,8 @@ def index(request):
         for value in (status, priority, area, search_query)
     )
     # Metrics stay based on the full queue (US07a behaviour).
-    all_requests = _get_request_list("/requests")
+    api_token = get_staff_api_token(request.user)
+    all_requests = _get_request_list("/requests", token=api_token)
     demand = None if all_requests is None else _support_demand(all_requests)
     now = timezone.now()
     waiting_times = None if all_requests is None else _waiting_times(all_requests, now)
@@ -271,7 +290,7 @@ def index(request):
     )
     if api_filters:
         queue_path = _requests_path(status=status, priority=priority, area=area)
-        requests_data = _get_request_list(queue_path)
+        requests_data = _get_request_list(queue_path, token=api_token)
         if requests_data is None:
             data_unavailable = True
             requests_data = []
@@ -291,7 +310,7 @@ def index(request):
     outstanding_count = new_count + in_progress_count
 
     # Fetch cooling centres from Flask API.
-    centres = _centre_occupancy(_get_json("/centres"))
+    centres = _centre_occupancy(_get_json("/centres", token=api_token))
     centres_unavailable = centres is None
     if centres_unavailable:
         data_unavailable = True
@@ -425,7 +444,10 @@ def request_detail(request, request_id):
 
         error_message = message
 
-    support_request = _get_json(f"/requests/{request_id}")
+    support_request = _get_json(
+        f"/requests/{request_id}",
+        token=get_staff_api_token(request.user),
+    )
 
     if not isinstance(support_request, dict):
         raise Http404("Support request not found")

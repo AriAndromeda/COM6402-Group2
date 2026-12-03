@@ -678,6 +678,7 @@ def _serialize_request(record):
 
 # 4. READ: all requests, optionally filtered by a known field.
 @app.get("/api/requests")
+@require_staff("staff", "supervisor")
 def list_requests():
     query = db.select(SupportRequest)
 
@@ -699,6 +700,7 @@ def list_requests():
 
 # 5. READ: one request by its ID, or return a 404 error.
 @app.get("/api/requests/<int:request_id>")
+@require_staff("staff", "supervisor")
 def get_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
@@ -987,6 +989,7 @@ def create_centre():
 
 
 @app.get("/api/centres")
+@require_staff("staff", "supervisor")
 def list_centres():
     records = db.session.scalars(
         db.select(CoolingCentre).order_by(CoolingCentre.id)
@@ -995,6 +998,7 @@ def list_centres():
 
 
 @app.get("/api/centres/<int:centre_id>")
+@require_staff("staff", "supervisor")
 def get_centre(centre_id):
     record = db.session.get(CoolingCentre, centre_id)
     if record is None:
@@ -1106,6 +1110,7 @@ def create_booking():
         raise
 
 @app.get("/api/bookings/<int:booking_id>")
+@require_staff("staff", "supervisor")
 def get_booking(booking_id):
     record = db.session.get(Booking, booking_id)
     if record is None:
