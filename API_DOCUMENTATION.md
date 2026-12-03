@@ -34,7 +34,7 @@ Requires staff Bearer authentication (`Authorization: Bearer <token>`).
 
 Purpose:
 Retrieve support requests, optionally filtered by
-category, status, priority or area.
+category, status, priority, area or free-text query.
 
 Supported query parameters:
 
@@ -44,10 +44,11 @@ Supported query parameters:
 | status | Current request status | new |
 | priority | Request priority | high |
 | area | Geographical area | Bolton |
+| q | Free-text search (description substring or exact request id) | water |
 
 Example:
 
-GET /api/requests?category=welfare&priority=high&area=Bolton
+GET /api/requests?category=welfare&priority=high&area=Bolton&q=water
 
 Successful response (200 OK):
 
@@ -235,6 +236,10 @@ Status:
 - Area filtering is case-insensitive.
 - Category, status and priority matching is
   case-sensitive.
+- Free-text ``q`` matches case-insensitively against
+  the request description (substring) or the exact
+  request id. Descriptions are decrypted before
+  matching when encryption at rest is enabled.
 - Results are ordered by request ID.
 - Searches with no matches return 200 OK and [].
 - Unrecognised query parameters are ignored.
@@ -315,6 +320,16 @@ disabled, the adapter falls back to mock mode. Fallback responses set
 `[SIMULATED / MOCK FALLBACK]` so mock output is never mistaken for a
 live model reply.
 
+US20 medical-advice filter: prompts that ask for a diagnosis, prescription,
+dosage or personalised treatment are **not** sent to the adapter. The API
+returns HTTP **422** with `blocked: true`, a `disclaimer`, `redirects`
+(NHS 111 / 999 / NHS website / GP), `request_type` and `reason`. General
+heat-health prompts remain allowed. If model output still contains clinical
+instructions, `text` is replaced with the disclaimer and `blocked: true`
+is set on the 200 response. Blocks are audited as `MEDICAL_ADVICE_BLOCKED`.
+Detection is regex/keyword based (not clinical NLP) and may miss heavy
+paraphrase; it is a safeguard, not a guarantee.
+
 ## 11. AI Triage Draft (US08a)
 
 Endpoint: POST /api/requests/{id}/triage
@@ -334,6 +349,13 @@ The response always sets `draft: true`, `applied: false` and
 `status: "pending_review"`. Triage **does not** change the stored
 support request. Incomplete or very short descriptions are flagged with
 `suggestion.incomplete: true` and do not invent missing personal details.
+
+US20: if the support-request description seeks clinical diagnosis,
+prescription or treatment advice, triage returns HTTP **422** with the same
+blocked payload shape as `/api/llm/generate` (disclaimer + healthcare
+redirects) and does not create a draft. When a draft is generated, every
+text field (`summary`, `rationale`, `support_option`) is scanned; unsafe
+fields are redacted before persistence (no early exit after the first hit).
 
 `provider`, `mode`, `model`, `simulated` and `is_live` reflect the
 adapter call that produced the draft. `generation_path` explains whether

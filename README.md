@@ -23,7 +23,7 @@ A staff dashboard for managing cooling-centre support requests. The application 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/api/health` | GET | Health check – returns `{"status": "ok"}` (public) |
-| `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`) |
+| `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`, free-text `q`) |
 | `/api/requests` | POST | Public create of a support request |
 | `/api/requests/<id>` | GET / PATCH / DELETE | Staff-only get/update/delete of a single request |
 | `/api/centres` | GET / POST | Staff-only list or create centres |
@@ -42,7 +42,9 @@ A staff dashboard for managing cooling-centre support requests. The application 
 
 **LLM adapter (US13):** defaults to safe **mock** mode. Optional live provider via `HEATSHIELD_LLM_*` env vars (requires `HEATSHIELD_LLM_ALLOW_EXTERNAL=true`). `/api/llm/generate` needs staff Bearer auth. Prompts max 2000 chars; fictional case text only. Rate limits / errors fall back to clearly labelled mock output. See `API_DOCUMENTATION.md`.
 
-**AI triage (US08a/US08b/US08c):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Staff can edit pending drafts, then **approve** (applies category/priority to the live request) or **reject/abandon** (leave confirmed records unchanged). Incomplete drafts cannot be approved until edited. Decisions are audit-logged to the responsible staff member.
+**AI triage (US08a/US08b/US08c):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Staff can edit pending drafts, then **approve** (applies category/priority to the live request) or **reject/abandon** (leave confirmed records unchanged). Incomplete drafts cannot be approved until edited. Decisions are audit-logged to the responsible staff member. US20 also blocks triage when the request description seeks clinical advice.
+
+**Medical advice filter (US20):** diagnosis, prescription/dosage and personalised treatment requests are blocked before AI runs (`422` with disclaimer + NHS 111 / 999 redirects). General heat-health guidance remains allowed. AI output is scanned and redacted if clinical instructions appear (every triage text field is checked). Blocks are written to `SecurityAuditLog` as `MEDICAL_ADVICE_BLOCKED`. Matching is regex-based, not clinical NLP — paraphrases can be missed; staff judgement still applies.
 
 **Models:**
 
