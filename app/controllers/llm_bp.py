@@ -1,4 +1,4 @@
-"""LLM adapter and AI triage controller (US13 / US08a / US08b / US08c).
+"""LLM adapter and AI triage controller (US13 / US08a–c / US20).
 
 US13 – configurable LLM integration (Sprint 1 attempt): mock provider by
 default; live OpenAI-compatible calls are opt-in via HEATSHIELD_LLM_* env
@@ -11,6 +11,8 @@ attempts are settled by a conditional UPDATE so exactly one close wins.
 
 US08c – staff may edit pending drafts, then approve (apply category/priority
 to the live request) or reject/abandon. Decisions are audit-logged.
+
+US20 – medical-advice filter on generate/triage inputs and AI outputs.
 """
 
 import json
@@ -31,6 +33,7 @@ from app.models.cooling_centre import CoolingCentre
 from app.models.support_request import SupportRequest
 from app.models.triage_draft import TriageDraft
 from app.utils.auth import require_staff
+from app.utils.security import log_security_event
 from app.utils.validation import (
     ALLOWED_CATEGORIES,
     ALLOWED_PRIORITIES,
@@ -38,6 +41,12 @@ from app.utils.validation import (
 )
 
 from llm_adapter import MAX_PROMPT_LENGTH, get_adapter
+from medical_advice_filter import (
+    assess_medical_advice_request,
+    blocked_response_body,
+    redact_medical_advice_text,
+    scan_medical_advice_output,
+)
 from triage import generate_triage_draft
 
 bp = Blueprint("llm", __name__)
@@ -77,7 +86,37 @@ def llm_generate():
             )
         }), 400
 
+    # US20: block diagnosis / prescription / treatment prompts before AI runs.
+    decision = assess_medical_advice_request(cleaned)
+    if decision.blocked:
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            decision.to_log_details(source="llm_generate_input"),
+        )
+        return jsonify(
+            blocked_response_body(decision, source="llm_generate")
+        ), 422
+
     result = get_adapter().generate(cleaned)
+    output_decision = scan_medical_advice_output(result.get("text", ""))
+    if output_decision.blocked:
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            output_decision.to_log_details(source="llm_generate_output"),
+        )
+        blocked = blocked_response_body(
+            output_decision, source="llm_generate"
+        )
+        result = {
+            **result,
+            "text": redact_medical_advice_text(result.get("text", "")),
+            "blocked": True,
+            "filter": "medical_advice",
+            "request_type": output_decision.request_type,
+            "reason": output_decision.reason,
+            "disclaimer": blocked["disclaimer"],
+            "redirects": blocked["redirects"],
+        }
     return jsonify(result)
 
 
@@ -105,6 +144,40 @@ def _snapshot_booking(booking):
         "spaces_required": booking.spaces_required,
         "status": booking.status,
     }
+
+
+def _sanitize_triage_suggestion(suggestion, request_id):
+    """Scan every triage text field and redact clinical AI content (US20).
+
+    Unlike an early-exit loop, every field in ``summary`` / ``rationale`` /
+    ``support_option`` is checked so unsafe text cannot remain in a sibling
+    field after the first hit.
+    """
+    blocked_any = False
+    for field in ("summary", "rationale", "support_option"):
+        field_decision = scan_medical_advice_output(suggestion.get(field, ""))
+        if not field_decision.blocked:
+            continue
+        blocked_any = True
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            field_decision.to_log_details(source=f"triage_output_{field}")
+            + f"; request_id={request_id}",
+        )
+        suggestion[field] = redact_medical_advice_text(
+            suggestion.get(field, "")
+        )
+
+    if blocked_any:
+        suggestion["incomplete"] = True
+        missing = suggestion.get("missing_fields") or []
+        if isinstance(missing, list) and "clinical_review" not in missing:
+            suggestion["missing_fields"] = [*missing, "clinical_review"]
+        suggestion["support_option"] = (
+            "Flag for clinical/medical pathway review "
+            "(staff decision required) — AI clinical content was blocked"
+        )
+    return suggestion
 
 
 def _persist_triage_draft(request_id, suggestion):
@@ -294,7 +367,25 @@ def triage_support_request(request_id):
         "priority": record.priority,
         "status": record.status,
     }
+    # US20: block triage AI when the case text seeks clinical advice.
+    triage_decision = assess_medical_advice_request(draft_input["description"])
+    if triage_decision.blocked:
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            triage_decision.to_log_details(source="triage_input")
+            + f"; request_id={request_id}",
+        )
+        body = blocked_response_body(triage_decision, source="triage")
+        body.update({
+            "request_id": record.id,
+            "draft": False,
+            "applied": False,
+            "status": "blocked",
+        })
+        return jsonify(body), 422
+
     suggestion = generate_triage_draft(draft_input)
+    suggestion = _sanitize_triage_suggestion(suggestion, request_id)
     draft_row = _persist_triage_draft(request_id, suggestion)
 
     # Re-load and confirm the persisted request/bookings are unchanged.
