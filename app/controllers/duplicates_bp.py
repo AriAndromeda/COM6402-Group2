@@ -298,6 +298,8 @@ def duplicate_history(request_id):
     root = record if record.merged_into_id is None else db.session.get(SupportRequest, record.merged_into_id)
     if root is None:
         return jsonify({"error": "Canonical request not found"}), 404
+    if root.merged_into_id is not None:
+        return jsonify({"error": "Canonical request link is invalid"}), 409
     history = _private_request_history(_request_group(root))
     reserved = _reserved_booking_ids([row["id"] for row in history]) if len(history) > 1 else set()
     for row in history:

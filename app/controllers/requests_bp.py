@@ -33,9 +33,10 @@ bp = Blueprint("requests", __name__, url_prefix="/api/requests")
 
 
 # ---------------------------------------------------------------------------
-# READ — list all requests (public, optionally filtered).
+# READ — list all requests (staff-only; optionally filtered).
 # ---------------------------------------------------------------------------
 @bp.route("", methods=["GET"])
+@require_staff("staff", "supervisor")
 def list_requests():
     query = db.select(SupportRequest).where(SupportRequest.merged_into_id.is_(None))
 
@@ -57,9 +58,10 @@ def list_requests():
 
 
 # ---------------------------------------------------------------------------
-# READ — one request by ID.
+# READ — one request by ID (staff-only).
 # ---------------------------------------------------------------------------
 @bp.route("/<int:request_id>", methods=["GET"])
+@require_staff("staff", "supervisor")
 def get_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:

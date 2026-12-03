@@ -115,12 +115,13 @@ def test_us12_dashboard_uses_canonical_demand_and_preserves_centre_capacity(
         }).status_code == 201
     flag, = client.get("/api/duplicate-flags", headers=staff_headers).json
 
-    def api_get(url, *, params=None, timeout):
+    def api_get(url, *, params=None, headers=None, timeout):
         target = urlsplit(url)
-        response = client.get(target.path, query_string=params or target.query)
+        response = client.get(target.path, query_string=params or target.query, headers=headers)
         return Mock(status_code=response.status_code, **{"json.return_value": response.get_json()})
 
     monkeypatch.setattr("dashboard.views.requests.get", api_get)
+    monkeypatch.setenv("HEATSHIELD_API_TOKEN_METRICS_REVIEWER", staff_headers["Authorization"].split()[1])
     operator = django_user_model.objects.create_user(username="metrics_reviewer")
     operator.groups.add(Group.objects.create(name="Heat Shield Staff"))
     browser = Client()
@@ -276,3 +277,24 @@ def test_retired_request_detail_points_staff_to_canonical_history(
     assert b"This request is no longer active." in response.content
     assert reverse("dashboard:duplicate_history", args=[7]).encode() in response.content
     assert patch.call_args.kwargs["json"] == {"status": "in progress"}
+
+@pytest.mark.parametrize("case", ["malformed_queue", "malformed_history", "malformed_accept"])
+def test_malformed_successful_duplicate_api_response_is_a_controlled_error(review_browser, monkeypatch, case):
+    get = Mock(return_value=Mock(status_code=200, **{"json.return_value": []}))
+    post = Mock(return_value=Mock(status_code=200, **{"json.return_value": {}}))
+    monkeypatch.setattr("dashboard.views.requests.get", get)
+    monkeypatch.setattr("dashboard.views.requests.post", post)
+    review_browser.raise_request_exception = False
+
+    if case == "malformed_queue":
+        get.return_value.json.return_value = [{"id": 5, "requests": [None]}]
+        response = review_browser.get(reverse("dashboard:duplicates"))
+    elif case == "malformed_history":
+        get.return_value.json.return_value = {"canonical_id": 7, "requests": [{"id": "not-an-id"}]}
+        response = review_browser.get(reverse("dashboard:duplicate_history", args=[7]))
+    else:
+        response = review_browser.post(reverse("dashboard:duplicates"), {
+            "flag_id": "5", "decision": "accept", "canonical_id": "7", "review_token": "fixture-token",
+        })
+    assert response.status_code == 503
+    assert b"The duplicate review service is unavailable." in response.content

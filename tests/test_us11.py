@@ -48,7 +48,10 @@ def test_detection_requires_three_normalised_fields_and_keeps_names_private(clie
     assert len(client.get(QUEUE, headers=staff_headers).json) == 1
     assert client.get(QUEUE).status_code == 401
     for url in ("/api/requests", f"/api/requests/{first}"):
-        assert "requester_name" not in client.get(url).get_data(as_text=True)
+        assert client.get(url).status_code == 401
+        listing = client.get(url, headers=staff_headers)
+        assert listing.status_code == 200
+        assert "requester_name" not in listing.get_data(as_text=True)
 
 
 def test_database_rejects_self_reversed_and_repeated_pairs(client, staff_headers):
@@ -82,7 +85,7 @@ def test_rejection_requires_reason_and_audits_actor_once(client, staff_headers):
     assert saved["decided_at"]
     audit = db.session.query(AuditLog).filter_by(action="duplicate_rejected", resource_id=flag["id"]).one()
     assert audit.staff_user_id == saved["decided_by_staff_id"]
-    assert len(client.get("/api/requests").json) == 2
+    assert len(client.get("/api/requests", headers=staff_headers).json) == 2
 
 
 def test_sensitive_fields_are_encrypted_when_configured(client, staff_headers, monkeypatch):
@@ -120,7 +123,7 @@ def test_merge_keeps_original_data_and_explicitly_releases_one_booking(client, s
                         priority="high", rationale="Recorded", support_option="Cooling")
     db.session.add_all([*bookings, draft])
     db.session.commit()
-    exact_source = client.get(f"/api/requests/{second}?include=first_started_at").json
+    exact_source = client.get(f"/api/requests/{second}?include=first_started_at", headers=staff_headers).json
     flag = flag_for(client, staff_headers, first, second)
     assert [row["priority"] for row in flag["requests"]] == ["high", "critical"]
     assert [row["status"] for row in flag["requests"]] == ["new", "in progress"]
@@ -132,8 +135,8 @@ def test_merge_keeps_original_data_and_explicitly_releases_one_booking(client, s
         "canonical_id": first, "review_token": flag["review_token"],
     }, headers=staff_headers).status_code == 200
     assert client.post(accept, json={"canonical_id": second}, headers=staff_headers).status_code == 409
-    assert client.get(f"/api/requests/{second}?include=first_started_at").json == exact_source
-    assert [row["id"] for row in client.get("/api/requests").json] == [first]
+    assert client.get(f"/api/requests/{second}?include=first_started_at", headers=staff_headers).json == exact_source
+    assert [row["id"] for row in client.get("/api/requests", headers=staff_headers).json] == [first]
     assert db.session.get(TriageDraft, draft.id).request_id == second
     assert centre.spaces_available == 4
     assert all(booking.status == "confirmed" for booking in bookings)
@@ -170,7 +173,11 @@ def test_merge_keeps_original_data_and_explicitly_releases_one_booking(client, s
     assert centre.spaces_available == 6
     assert bookings[1].status == "cancelled"
     assert bookings[1].request_id == second
-    assert "cancellation_reason" not in client.get(f"/api/bookings/{bookings[1].id}").json
+    booking_url = f"/api/bookings/{bookings[1].id}"
+    assert client.get(booking_url).status_code == 401
+    booking_response = client.get(booking_url, headers=staff_headers)
+    assert booking_response.status_code == 200
+    assert "cancellation_reason" not in booking_response.json
     assert db.session.get(SupportRequest, second).merged_into_id == first
     assert client.patch(f"/api/requests/{second}", json={"status": "completed"}, headers=staff_headers).status_code == 409
     assert client.delete(f"/api/requests/{first}", headers=staff_headers).status_code == 409
@@ -198,7 +205,7 @@ def test_stale_review_rejects_changes_and_refreshes_comparison(client, staff_hea
     assert client.patch(f"/api/requests/{second}", headers=staff_headers, json={"area": "Elsewhere"}).status_code == 200
     assert client.get(QUEUE, headers=staff_headers).json == []
     assert accept(client, staff_headers, updated_flag, first).status_code == 409
-    assert len(client.get("/api/requests").json) == 2
+    assert len(client.get("/api/requests", headers=staff_headers).json) == 2
 
 
 def test_successive_merges_keep_flat_history_and_supersede_source_flags(client, staff_headers):
@@ -373,13 +380,13 @@ def test_malformed_flag_actions_do_not_resolve_the_flag(client, staff_headers):
     assert db.session.query(AuditLog).filter_by(resource_type="duplicate_flag").count() == 0
 
 
-def test_public_submission_cannot_assign_a_canonical_link(client):
+def test_public_submission_cannot_assign_a_canonical_link(client, staff_headers):
     response = client.post("/api/requests", json={
         "area": "Bolton", "category": "cooling", "description": "Cooling advice", "merged_into_id": 1,
     })
     assert response.status_code == 400
     assert response.json["error"] == "Cannot set merged_into_id"
-    assert client.get("/api/requests").json == []
+    assert client.get("/api/requests", headers=staff_headers).json == []
 
 
 def test_failed_flag_insert_rolls_back_submitted_request(client, staff_headers, monkeypatch):
@@ -399,7 +406,7 @@ def test_failed_flag_insert_rolls_back_submitted_request(client, staff_headers, 
         assert response.json == {"error": "Internal server error"}
     finally:
         event.remove(DuplicateFlag, "before_insert", fail_flag)
-    assert [row["id"] for row in client.get("/api/requests").json] == [first]
+    assert [row["id"] for row in client.get("/api/requests", headers=staff_headers).json] == [first]
     assert client.get(QUEUE, headers=staff_headers).json == []
     second = submit(client, description="Retry")
     assert flag_for(client, staff_headers, first, second)["decision"] == "pending"
@@ -424,7 +431,7 @@ def test_history_ignores_a_corrupt_snapshot_and_reports_an_orphaned_link(client,
     response = client.get(route, headers=staff_headers)
     assert response.status_code == 404
     assert response.json["error"] == "Canonical request not found"
-    assert client.get(f"/api/requests/{second}").json["description"] == "Original text"
+    assert client.get(f"/api/requests/{second}", headers=staff_headers).json["description"] == "Original text"
 
 
 def test_queue_excludes_orphaned_pending_flags(client, staff_headers):

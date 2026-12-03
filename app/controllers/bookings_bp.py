@@ -121,9 +121,10 @@ def create_booking():
 
 
 # ---------------------------------------------------------------------------
-# READ — one booking by ID (public).
+# READ — one booking by ID (staff-only).
 # ---------------------------------------------------------------------------
 @bp.route("/<int:booking_id>", methods=["GET"])
+@require_staff("staff", "supervisor")
 def get_booking(booking_id):
     record = db.session.get(Booking, booking_id)
     if record is None:

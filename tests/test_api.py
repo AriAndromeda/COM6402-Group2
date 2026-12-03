@@ -1,5 +1,5 @@
 
-def test_create_and_retrieve_request(client):
+def test_create_and_retrieve_request(client, staff_headers):
     # Create a fictional support request
     data = {
         "description": "Water assistance needed",
@@ -17,7 +17,7 @@ def test_create_and_retrieve_request(client):
     request_id = response.json["id"]
 
     # Retrieve the request using GET
-    result = client.get(f"/api/requests/{request_id}")
+    result = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     # Check the saved information
     assert result.status_code == 200
@@ -48,13 +48,13 @@ def test_update_request(client, staff_headers):
     assert updated.json["status"] == "in progress"
 
     # Verify the updated status was saved
-    result = client.get(f"/api/requests/{request_id}")
+    result = client.get(f"/api/requests/{request_id}", headers=staff_headers)
 
     assert result.status_code == 200
     assert result.json["status"] == "in progress"
 
 
-def test_missing_required_field(client):
+def test_missing_required_field(client, staff_headers):
     # Create a request without a description
     data = {
         "category": "welfare",
@@ -69,14 +69,14 @@ def test_missing_required_field(client):
     assert response.json["error"] == "description is required"
 
     # Confirm the invalid request was not saved
-    result = client.get("/api/requests")
+    result = client.get("/api/requests", headers=staff_headers)
 
     assert result.json == []
 
 
-def test_request_not_found(client):
+def test_request_not_found(client, staff_headers):
     # Try to retrieve a request that does not exist
-    response = client.get("/api/requests/999")
+    response = client.get("/api/requests/999", headers=staff_headers)
 
     # Check that the API returns 404
     assert response.status_code == 404
@@ -85,7 +85,7 @@ def test_request_not_found(client):
     assert response.json["error"] == "Request not found"
 
 
-def test_filter_requests_by_area(client):
+def test_filter_requests_by_area(client, staff_headers):
     # Create requests in two different areas
     client.post("/api/requests", json={
         "description": "Water assistance",
@@ -100,7 +100,7 @@ def test_filter_requests_by_area(client):
     })
 
     # Filter requests for Bolton only
-    response = client.get("/api/requests?area=Bolton")
+    response = client.get("/api/requests?area=Bolton", headers=staff_headers)
 
     # Verify the filtering works
     assert response.status_code == 200
@@ -108,7 +108,7 @@ def test_filter_requests_by_area(client):
     assert response.json[0]["area"] == "Bolton"
 
 
-def test_invalid_json_input(client):
+def test_invalid_json_input(client, staff_headers):
     # Send invalid data instead of JSON
     response = client.post(
         "/api/requests",
@@ -120,7 +120,7 @@ def test_invalid_json_input(client):
     assert response.status_code == 400
 
     # Verify nothing was saved
-    result = client.get("/api/requests")
+    result = client.get("/api/requests", headers=staff_headers)
     assert result.json == []
 
 def test_delete_request(client, staff_headers):
@@ -141,7 +141,7 @@ def test_delete_request(client, staff_headers):
     assert deleted.status_code == 204
 
     # Confirm the deleted request no longer exists
-    result = client.get(f"/api/requests/{request_id}")
+    result = client.get(f"/api/requests/{request_id}", headers=staff_headers)
     assert result.status_code == 404
 
 def test_health_endpoint(client):
@@ -154,7 +154,7 @@ def test_health_endpoint(client):
     # Verify the expected JSON response
     assert response.json == {"status": "ok"}
 
-def test_empty_description_rejected(client):
+def test_empty_description_rejected(client, staff_headers):
     # Attempt to create a request with only spaces
     response = client.post("/api/requests", json={
         "description": "   ",
@@ -166,11 +166,11 @@ def test_empty_description_rejected(client):
     assert response.status_code == 400
 
     # Confirm the invalid request was not saved
-    result = client.get("/api/requests")
+    result = client.get("/api/requests", headers=staff_headers)
     assert result.status_code == 200
     assert result.json == []
 
-def test_missing_area_rejected(client):
+def test_missing_area_rejected(client, staff_headers):
     # Attempt to create a request without an area
     response = client.post("/api/requests", json={
         "description": "Water assistance needed",
@@ -182,6 +182,6 @@ def test_missing_area_rejected(client):
     assert response.json["error"] == "area is required"
 
     # Confirm no invalid record was saved
-    result = client.get("/api/requests")
+    result = client.get("/api/requests", headers=staff_headers)
     assert result.status_code == 200
     assert result.json == []

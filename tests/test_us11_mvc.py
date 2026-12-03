@@ -26,4 +26,23 @@ def test_retired_original_keeps_readable_triage_but_rejects_writes(client, staff
     assert denied.status_code == 409
     assert client.get(path, headers=staff_headers).json == original
     assert client.get(f"/api/requests/{second}/triage/drafts", headers=staff_headers).json["drafts"] == [original]
-    assert [row["id"] for row in client.get("/api/requests").json] == [first]
+    assert [row["id"] for row in client.get("/api/requests", headers=staff_headers).json] == [first]
+
+@pytest.mark.parametrize("shape", ["self", "cycle", "indirect"])
+def test_duplicate_history_rejects_corrupt_canonical_links(client, staff_headers, shape):
+    from app import SupportRequest, db
+
+    rows = [SupportRequest(area="Bolton", category="cooling", description=f"Fictional request {i}")
+            for i in range(3)]
+    db.session.add_all(rows)
+    db.session.flush()
+    first, second, third = rows
+    links = {"self": (first, first), "cycle": (second, first), "indirect": (second, third)}
+    first_destination, second_destination = links[shape]
+    first.merged_into_id = first_destination.id
+    second.merged_into_id = second_destination.id
+    db.session.commit()
+
+    result = client.get(f"/api/requests/{first.id}/duplicate-history", headers=staff_headers)
+    assert result.status_code == 409
+    assert "requests" not in result.json

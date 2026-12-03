@@ -29,6 +29,9 @@ Successful response (200 OK):
 
 Endpoint: GET /api/requests
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 Purpose:
 Retrieve support requests, optionally filtered by
 category, status, priority or area.
@@ -96,6 +99,9 @@ Invalid request:
 
 Endpoint: GET /api/requests/{id}
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 200 OK – Returns the matching support request.
 
 404 Not Found – Request does not exist.
@@ -153,6 +159,9 @@ Invalid request:
 
 Endpoint: GET /api/centres
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 Successful response:
 200 OK – Returns a JSON list of cooling centres.
 
@@ -161,6 +170,9 @@ An empty list is returned when no centres exist.
 ### 7.3 Retrieve a Cooling Centre by ID
 
 Endpoint: GET /api/centres/{id}
+
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
 
 Successful response:
 200 OK – Returns the requested cooling centre.
@@ -171,10 +183,10 @@ Not found:
 ## 8. Booking Endpoints
 
 POST /api/bookings
-Create a booking (201 Created).
+Create a booking (201 Created). Requires staff Bearer authentication.
 
 GET /api/bookings/{id}
-Retrieve a booking (200 OK or 404 Not Found).
+Retrieve a booking (200 OK or 404 Not Found). Requires staff Bearer authentication.
 
 Booking requests include:
 - request_id
@@ -473,8 +485,8 @@ representative the estimate is.
 `POST /api/requests` accepts an optional `requester_name` string of 1–120
 characters after trimming, with at least one letter or number and no control
 characters. Omission and JSON `null` keep the request eligible
-for ordinary intake without generating name-based matches. Names never appear
-in the public request responses. A potential match requires the same
+for ordinary intake without generating name-based matches. The public intake
+response and staff-authenticated ordinary request reads omit requester names. A potential match requires the same
 normalised name, area and category. Normalisation applies Unicode canonical
 normalisation, case folding, and whitespace collapsing, preserving punctuation
 and literal entity text. A match requires staff review before any merge.
@@ -493,7 +505,9 @@ Successful responses containing review data use `Cache-Control: no-store`.
 
 A stale review, a conflicting decision, or an attempt to change a merged source
 returns HTTP 409. The request list excludes merged sources, but an existing
-request detail URL can still retrieve the original public-shaped submission.
+request detail URL can still retrieve the original submission with a staff or
+supervisor Bearer token. History rejects a corrupt link to an inactive canonical
+record with HTTP 409.
 Staff history shows the original data, including conflicting priorities and
 statuses. It retains the canonical request fields from before its first merge
 even after later edits. Merging keeps each booking and draft attached to its original request

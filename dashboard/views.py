@@ -62,13 +62,44 @@ def public_home(request):
     return render(request, "dashboard/public_account.html")
 
 
-def _get_json(path):
-    """Fetch JSON from the Flask API, or return None on failure."""
+class FlaskApiAuthError(Exception):
+    """Flask rejected the dashboard staff token (HTTP 401/403)."""
+
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__(f"Flask API returned HTTP {status_code}")
+
+
+def _get_json(path, *, token=None):
+    """Fetch JSON from the Flask API, or return None on failure.
+
+    Staff read routes require a Bearer token (GDPR / production).
+    Authentication failures raise ``FlaskApiAuthError`` so views can show
+    403 instead of a misleading 404.
+    """
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
         params = {"include": "first_started_at"} if path == "/requests" else None
-        resp = requests.get(f"{API_BASE}{path}", params=params, timeout=5)
+        resp = requests.get(
+            f"{API_BASE}{path}",
+            params=params,
+            headers=headers or None,
+            timeout=5,
+        )
         if resp.status_code == 200:
             return resp.json()
+        if resp.status_code in (401, 403):
+            logger.warning(
+                "Flask API denied %s%s (status %s)",
+                API_BASE,
+                path,
+                resp.status_code,
+            )
+            raise FlaskApiAuthError(resp.status_code)
+    except FlaskApiAuthError:
+        raise
     except (requests.RequestException, ValueError):
         logger.warning("Flask API unreachable at %s%s", API_BASE, path)
     return None
@@ -102,8 +133,8 @@ def _apply_search(requests_data, query):
     ]
 
 
-def _get_request_list(path):
-    rows = _get_json(path)
+def _get_request_list(path, *, token=None):
+    rows = _get_json(path, token=token)
     if not isinstance(rows, list) or any(
         not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
         for row in rows
@@ -256,46 +287,61 @@ def index(request):
         for value in (status, priority, area, search_query)
     )
     # Metrics stay based on the full queue (US07a behaviour).
-    all_requests = _get_request_list("/requests")
-    demand = None if all_requests is None else _support_demand(all_requests)
-    now = timezone.now()
-    waiting_times = None if all_requests is None else _waiting_times(all_requests, now)
-    data_unavailable = demand is None or waiting_times is None
-    if all_requests is None:
-        all_requests = []
+    api_token = get_staff_api_token(request.user)
+    try:
+        all_requests = _get_request_list("/requests", token=api_token)
+        demand = None if all_requests is None else _support_demand(all_requests)
+        now = timezone.now()
+        waiting_times = (
+            None if all_requests is None else _waiting_times(all_requests, now)
+        )
+        data_unavailable = demand is None or waiting_times is None
+        if all_requests is None:
+            all_requests = []
 
-    # Queue: reuse the full list when no Flask filters are set (avoid a second fetch).
-    api_filters = any(
-        isinstance(value, str) and value.strip()
-        for value in (status, priority, area)
-    )
-    if api_filters:
-        queue_path = _requests_path(status=status, priority=priority, area=area)
-        requests_data = _get_request_list(queue_path)
-        if requests_data is None:
+        # Queue: reuse the full list when no Flask filters are set (avoid a
+        # second fetch).
+        api_filters = any(
+            isinstance(value, str) and value.strip()
+            for value in (status, priority, area)
+        )
+        if api_filters:
+            queue_path = _requests_path(
+                status=status, priority=priority, area=area
+            )
+            requests_data = _get_request_list(queue_path, token=api_token)
+            if requests_data is None:
+                data_unavailable = True
+                requests_data = []
+        else:
+            requests_data = list(all_requests)
+
+        # Optional free-text search is applied in-process after the API result.
+        requests_data = _apply_search(requests_data, search_query)
+
+        # Count requests by status (from full dataset).
+        total_requests = len(all_requests)
+        new_count = sum(1 for r in all_requests if r.get("status") == "new")
+        in_progress_count = sum(
+            1 for r in all_requests if r.get("status") == "in progress"
+        )
+        completed_count = sum(
+            1 for r in all_requests if r.get("status") == "completed"
+        )
+        outstanding_count = new_count + in_progress_count
+
+        # Fetch cooling centres from Flask API (staff-only reads).
+        centres = _centre_occupancy(
+            _get_json("/centres", token=api_token)
+        )
+        centres_unavailable = centres is None
+        if centres_unavailable:
             data_unavailable = True
-            requests_data = []
-    else:
-        requests_data = list(all_requests)
-
-    # Optional free-text search is applied in-process after the API result.
-    requests_data = _apply_search(requests_data, search_query)
-
-    # Count requests by status (from full dataset).
-    total_requests = len(all_requests)
-    new_count = sum(1 for r in all_requests if r.get("status") == "new")
-    in_progress_count = sum(
-        1 for r in all_requests if r.get("status") == "in progress"
-    )
-    completed_count = sum(1 for r in all_requests if r.get("status") == "completed")
-    outstanding_count = new_count + in_progress_count
-
-    # Fetch cooling centres from Flask API.
-    centres = _centre_occupancy(_get_json("/centres"))
-    centres_unavailable = centres is None
-    if centres_unavailable:
-        data_unavailable = True
-        centres = []
+            centres = []
+    except FlaskApiAuthError as exc:
+        raise PermissionDenied(
+            "Staff API credentials were rejected by the support service."
+        ) from exc
 
     total_capacity = sum(centre["capacity"] for centre in centres)
     total_available = sum(centre["spaces_available"] for centre in centres)
@@ -348,11 +394,14 @@ def get_staff_api_token(user):
         return None
 
     # Require canonical usernames to avoid ambiguous mappings.
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", user.username):
+    username = getattr(user, "username", None)
+    if not isinstance(username, str) or not re.fullmatch(
+        r"[a-z][a-z0-9_]{0,79}", username
+    ):
         return None
 
     variable_name = (
-        f"HEATSHIELD_API_TOKEN_{user.username.upper()}"
+        f"HEATSHIELD_API_TOKEN_{username.upper()}"
     )
 
     return os.environ.get(variable_name)
@@ -362,6 +411,9 @@ def _duplicate_staff_token(user):
     if not user.is_active or not user.groups.filter(name="Heat Shield Staff").exists():
         raise PermissionDenied("You are not authorised to review duplicate requests.")
     return get_staff_api_token(user)
+
+
+DUPLICATE_API_UNAVAILABLE = "The duplicate review service is unavailable."
 
 
 def _duplicate_api(token, path, payload=None):
@@ -382,7 +434,39 @@ def _duplicate_api(token, path, payload=None):
             return None, "Staff API authorisation was rejected.", 403
     except (requests.RequestException, ValueError, AttributeError):
         logger.warning("Duplicate review API request failed")
-    return None, "The duplicate review service is unavailable.", 503
+    return None, DUPLICATE_API_UNAVAILABLE, 503
+
+
+def _duplicate_has_id(row, key="id"):
+    return isinstance(row, dict) and type(row.get(key)) is int and row[key] > 0
+
+
+def _valid_duplicate_submissions(rows):
+    return isinstance(rows, list) and all(
+        _duplicate_has_id(row)
+        and isinstance(row.get("bookings", []), list)
+        and all(_duplicate_has_id(booking) for booking in row.get("bookings", []))
+        for row in rows
+    )
+
+
+def _valid_duplicate_queue(queue):
+    return isinstance(queue, list) and all(
+        _duplicate_has_id(flag)
+        and _valid_duplicate_submissions(flag.get("requests"))
+        and all(_valid_duplicate_submissions(row.get("originals", [])) for row in flag["requests"])
+        for flag in queue
+    )
+
+
+def _duplicate_history_data(token, request_id):
+    history, error, status = _duplicate_api(token, f"/requests/{request_id}/duplicate-history")
+    if status == 200 and (
+        not _duplicate_has_id(history, "canonical_id")
+        or not _valid_duplicate_submissions(history.get("requests"))
+    ):
+        return None, DUPLICATE_API_UNAVAILABLE, 503
+    return history, error, status
 
 
 @never_cache
@@ -405,12 +489,16 @@ def duplicates(request):
         else:
             decision, error, status = _duplicate_api(token, f"/duplicate-flags/{flag_id}/{action}", payload)
             if status == 200:
-                if action == "accept":
+                if action == "reject":
+                    return redirect("dashboard:duplicates")
+                if _duplicate_has_id(decision, "canonical_id") and decision["canonical_id"] == payload["canonical_id"]:
                     return redirect("dashboard:duplicate_history", request_id=decision["canonical_id"])
-                return redirect("dashboard:duplicates")
+                error, status = DUPLICATE_API_UNAVAILABLE, 503
     queue, queue_error, queue_status = _duplicate_api(token, "/duplicate-flags")
+    if queue_status == 200 and not _valid_duplicate_queue(queue):
+        queue, queue_error, queue_status = [], DUPLICATE_API_UNAVAILABLE, 503
     return render(request, "dashboard/duplicates.html", {
-        "flags": queue if isinstance(queue, list) else [],
+        "flags": queue or [],
         "error": error or queue_error,
     }, status=status if error else queue_status)
 
@@ -420,7 +508,7 @@ def duplicates(request):
 @require_safe
 def duplicate_history(request, request_id):
     token = _duplicate_staff_token(request.user)
-    history, error, status = _duplicate_api(token, f"/requests/{request_id}/duplicate-history")
+    history, error, status = _duplicate_history_data(token, request_id)
     return render(request, "dashboard/duplicate_history.html", {
         "history": history, "error": error,
     }, status=status)
@@ -437,7 +525,7 @@ def cancel_duplicate_booking(request, request_id, booking_id):
     )
     if status == 200:
         return redirect("dashboard:duplicate_history", request_id=request_id)
-    history, _, _ = _duplicate_api(token, f"/requests/{request_id}/duplicate-history")
+    history, _, _ = _duplicate_history_data(token, request_id)
     return render(request, "dashboard/duplicate_history.html", {
         "history": history, "error": error,
     }, status=status)
@@ -513,7 +601,15 @@ def request_detail(request, request_id):
 
         error_message = message
 
-    support_request = _get_json(f"/requests/{request_id}")
+    try:
+        support_request = _get_json(
+            f"/requests/{request_id}",
+            token=get_staff_api_token(request.user),
+        )
+    except FlaskApiAuthError as exc:
+        raise PermissionDenied(
+            "Staff API credentials were rejected by the support service."
+        ) from exc
 
     if not isinstance(support_request, dict):
         raise Http404("Support request not found")
