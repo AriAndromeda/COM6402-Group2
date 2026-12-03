@@ -110,7 +110,16 @@ def create_booking():
         # US06 + US08d: Commit capacity, booking and audit atomically.
         db.session.commit()
 
-        return jsonify(booking.to_dict()), 201
+        result = booking.to_dict()
+        # US10: indicate manual mode when AI service is unavailable.
+        try:
+            from llm_adapter import get_adapter
+            adapter_status = get_adapter().public_status()
+            if adapter_status.get("mode") == "mock":
+                result["mode"] = "manual"
+        except Exception:  # noqa: BLE001 — never let status checks break bookings.
+            result["mode"] = "manual"
+        return jsonify(result), 201
 
     except Exception:
         db.session.rollback()
