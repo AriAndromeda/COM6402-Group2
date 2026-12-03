@@ -1,4 +1,4 @@
-"""Isolated AI triage draft model (US08b)."""
+"""Isolated AI triage draft model (US08b / US08c)."""
 
 import json
 from datetime import datetime, timezone
@@ -7,7 +7,7 @@ from app.database import db
 
 
 class TriageDraft(db.Model):
-    """Persisted AI triage suggestion that never auto-applies to live records."""
+    """Persisted AI triage suggestion; applies only after staff approval (US08c)."""
 
     __tablename__ = "triage_draft"
 
@@ -25,7 +25,7 @@ class TriageDraft(db.Model):
     support_option = db.Column(db.Text, nullable=False)
     incomplete = db.Column(db.Boolean, nullable=False, default=False)
     missing_fields_json = db.Column(db.Text, nullable=False, default="[]")
-    # pending_review | rejected | abandoned — never "applied" in US08b.
+    # pending_review | rejected | abandoned | approved
     status = db.Column(db.String(20), nullable=False, default="pending_review")
     applied = db.Column(db.Boolean, nullable=False, default=False)
     provider = db.Column(db.String(40), nullable=True)
@@ -34,6 +34,19 @@ class TriageDraft(db.Model):
     simulated = db.Column(db.Boolean, nullable=False, default=True)
     is_live = db.Column(db.Boolean, nullable=False, default=False)
     generation_path = db.Column(db.String(60), nullable=True)
+    # US08c accountability: who edited / decided.
+    last_edited_by_staff_id = db.Column(
+        db.Integer, db.ForeignKey("staff_user.id"), nullable=True
+    )
+    # True once staff edited assessment content (not only incomplete flags).
+    staff_assessment_edited = db.Column(
+        db.Boolean, nullable=False, default=False
+    )
+    decided_by_staff_id = db.Column(
+        db.Integer, db.ForeignKey("staff_user.id"), nullable=True
+    )
+    decided_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    decision_note = db.Column(db.Text, nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False)
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False)
 
@@ -64,7 +77,7 @@ class TriageDraft(db.Model):
             "support_option": self.support_option,
             "incomplete": bool(self.incomplete),
             "missing_fields": self.missing_fields,
-            "draft": True,
+            "draft": self.status == "pending_review" and not bool(self.applied),
             "status": self.status,
             "applied": bool(self.applied),
             "provider": self.provider,
@@ -73,6 +86,13 @@ class TriageDraft(db.Model):
             "simulated": bool(self.simulated),
             "is_live": bool(self.is_live),
             "generation_path": self.generation_path,
+            "last_edited_by_staff_id": self.last_edited_by_staff_id,
+            "staff_assessment_edited": bool(self.staff_assessment_edited),
+            "decided_by_staff_id": self.decided_by_staff_id,
+            "decided_at": (
+                self.decided_at.isoformat() if self.decided_at else None
+            ),
+            "decision_note": self.decision_note,
             "created_at": str(self.created_at),
             "updated_at": str(self.updated_at),
         }
