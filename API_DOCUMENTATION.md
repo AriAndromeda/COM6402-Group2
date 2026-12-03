@@ -75,10 +75,22 @@ Required JSON fields:
 - description
 - category
 - area
+- captcha_token (from `GET /api/captcha`)
+- captcha_answer (solution to the challenge question)
 
 Optional fields:
 - priority (default: medium)
 - status (default: new)
+
+CAPTCHA:
+1. Call `GET /api/captcha` to receive `{ captcha_token, question, expires_in }`.
+2. Include `captcha_token` and `captcha_answer` on `POST /api/requests`.
+3. Tokens are single-use and expire after about 10 minutes.
+4. Failed or missing captcha responses return HTTP 400 with a JSON `error`.
+
+In automated tests (`TESTING=true`), captcha fields may be omitted unless
+`CAPTCHA_REQUIRED` / `HEATSHIELD_CAPTCHA_REQUIRED` forces enforcement.
+Set `HEATSHIELD_CAPTCHA_SECRET` in real deployments.
 
 Example request:
 
@@ -87,7 +99,9 @@ Example request:
   "category": "welfare",
   "area": "Bolton",
   "priority": "high",
-  "status": "new"
+  "status": "new",
+  "captcha_token": "<token from /api/captcha>",
+  "captcha_answer": 7
 }
 
 Successful response:

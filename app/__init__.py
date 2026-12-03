@@ -52,6 +52,7 @@ def create_app(config_overrides=None):
     # 2. Register blueprint controllers (routes layer).
     from app.controllers import (
         bookings_bp,
+        captcha_bp,
         centres_bp,
         duplicates_bp,
         llm_bp,
@@ -63,6 +64,7 @@ def create_app(config_overrides=None):
     app.register_blueprint(centres_bp)
     app.register_blueprint(bookings_bp)
     app.register_blueprint(duplicates_bp)
+    app.register_blueprint(captcha_bp)
     app.register_blueprint(supervisor_bp)
     app.register_blueprint(llm_bp)
 

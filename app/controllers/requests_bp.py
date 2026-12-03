@@ -2,7 +2,7 @@
 
 from datetime import timezone
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import case, literal, or_, update
 
 # Resolve encrypt/decrypt helpers (and datetime for clock patching) through
@@ -18,6 +18,7 @@ from app.models.audit_log import AuditLog
 from app.models.duplicate_flag import DuplicateFlag
 from app.models.support_request import SupportRequest, _lock_active_request
 from app.utils.auth import require_staff
+from app.utils.captcha import captcha_is_required, verify_captcha
 from app.utils.security import log_security_event, sanitize_input
 from app.utils.validation import (
     ALLOWED_CATEGORIES,
@@ -111,6 +112,20 @@ def create_request():
         return jsonify({"error": "Cannot set first_started_at"}), 400
     if "merged_into_id" in data:
         return jsonify({"error": "Cannot set merged_into_id"}), 400
+
+    captcha_token = data.get("captcha_token")
+    captcha_answer = data.get("captcha_answer")
+    captcha_fields_present = ("captcha_token" in data) or ("captcha_answer" in data)
+    if captcha_is_required(current_app) or captcha_fields_present:
+        ok, captcha_error = verify_captcha(
+            current_app,
+            captcha_token,
+            captcha_answer,
+        )
+        if not ok:
+            log_security_event("CAPTCHA_REJECTED", captcha_error)
+            return jsonify({"error": captcha_error}), 400
+
     requester_name = data.get("requester_name")
     if requester_name is not None:
         requester_name = _valid_requester_name(requester_name)
