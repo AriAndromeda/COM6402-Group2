@@ -534,6 +534,108 @@ class TestApproveAndReject:
         assert draft.status == "pending_review"
         assert draft.decided_by_staff_id is None
 
+    def test_cannot_approve_when_required_text_fields_blank(
+        self, client, staff_headers
+    ):
+        """Empty summary/rationale/etc. blocks approve even if incomplete=false."""
+        row = _create_request()
+        draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+        draft = db.session.get(TriageDraft, draft_id)
+        draft.incomplete = False
+        draft.missing_fields_json = "[]"
+        draft.summary = "   "
+        db.session.commit()
+
+        resp = client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["applied"] is False
+        db.session.refresh(draft)
+        assert draft.status == "pending_review"
+        assert draft.applied is False
+
+    def test_approve_reports_incomplete_when_claim_loses_to_flag(
+        self, client, staff_headers, monkeypatch
+    ):
+        """If the atomic claim fails and the draft is still pending but incomplete."""
+        import importlib
+        from types import SimpleNamespace
+
+        llm_module = importlib.import_module("app.controllers.llm_bp")
+        real_block = llm_module._draft_approval_block_reason
+        calls = {"n": 0}
+
+        def skip_precheck_then_real(draft):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None
+            return real_block(draft)
+
+        monkeypatch.setattr(
+            llm_module, "_draft_approval_block_reason", skip_precheck_then_real
+        )
+
+        row = _create_request()
+        draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+        draft = db.session.get(TriageDraft, draft_id)
+        draft.incomplete = True
+        db.session.commit()
+
+        monkeypatch.setattr(
+            llm_module.db.session,
+            "execute",
+            lambda *_args, **_kwargs: SimpleNamespace(rowcount=0),
+        )
+
+        resp = client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert body["applied"] is False
+        assert "Incomplete" in body["error"]
+        db.session.refresh(draft)
+        assert draft.status == "pending_review"
+        assert draft.applied is False
+
+    def test_approve_rolls_back_claim_if_post_check_finds_incomplete(
+        self, client, staff_headers, monkeypatch
+    ):
+        """Successful claim must still roll back if post-claim completeness fails."""
+        import importlib
+
+        llm_module = importlib.import_module("app.controllers.llm_bp")
+        calls = {"n": 0}
+
+        def flaky_block_reason(draft):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None
+            return "Incomplete drafts cannot be approved; edit or reject them"
+
+        monkeypatch.setattr(
+            llm_module, "_draft_approval_block_reason", flaky_block_reason
+        )
+
+        row = _create_request()
+        draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+
+        resp = client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["applied"] is False
+        draft = db.session.get(TriageDraft, draft_id)
+        db.session.refresh(draft)
+        assert draft.status == "pending_review"
+        assert draft.applied is False
+        db.session.refresh(row)
+        assert row.priority == "medium"
+
 
 @pytest.fixture
 def us08c_file_db(tmp_path):
