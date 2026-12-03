@@ -187,7 +187,7 @@ Tests use an in-memory SQLite database for the Flask side and mocked HTTP respon
 - **Authentication** – Protected Flask API operations require US06 staff Bearer tokens. Django dashboard access requires membership in the `Heat Shield Staff` group.
 - **Data persistence** – Both services use SQLite databases (`heatshield.db` for Flask, `db.sqlite3` for Django). These are ignored in `.gitignore`.
 - **Port fallback** – If port 5000 is occupied by another application, `start.sh` automatically starts Flask on port 5001 and updates the Django API URL accordingly.
-- **Security (US19)** – All user inputs are HTML-sanitised to prevent XSS attacks. Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
+- **Security (US19)** – User strings are trimmed; SQL injection is blocked by parameterised queries and enum validation. API JSON returns plain text (Django templates HTML-escape on render). Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
 
 
 ## US24 – Public Account Creation
@@ -248,7 +248,7 @@ see `US06_SECURITY_DOCUMENTATION.md`.
 
 The API is hardened against common web threats:
 
-- **Input sanitisation** — All user strings are HTML-escaped before storage; SQL injection prevented by parameterised queries and enum validation.
+- **Input sanitisation** — User strings are trimmed; SQL injection prevented by parameterised queries and enum validation. API JSON keeps plain text; the Django dashboard HTML-escapes once at template render (avoids double-encoding with API `html.escape`).
 - **Generic error messages** — Global handlers return plain JSON errors. No stack traces or system internals leak to clients (debug mode off by default).
 - **Encryption at rest** — Request descriptions encrypted with Fernet when `HEATSHIELD_ENCRYPTION_KEY` is set; falls back to plain text in dev.
 - **Security event logging** — Failed auth, access denied, and rejected inputs are logged to `security_events.log`.
