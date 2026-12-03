@@ -420,6 +420,120 @@ class TestApproveAndReject:
         assert row.category == "cooling"
         assert row.priority == "high"
 
+    def test_cannot_approve_when_missing_fields_remain(
+        self, client, staff_headers
+    ):
+        """Clearing incomplete alone must not bypass missing-field checks."""
+        row = _create_request()
+        draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+        edited = client.patch(
+            f"/api/triage-drafts/{draft_id}",
+            headers=staff_headers,
+            json={
+                "incomplete": False,
+                "missing_fields": ["area"],
+            },
+        )
+        assert edited.status_code == 200
+        assert edited.get_json()["draft"]["incomplete"] is False
+        assert edited.get_json()["draft"]["missing_fields"] == ["area"]
+
+        resp = client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["applied"] is False
+        draft = db.session.get(TriageDraft, draft_id)
+        assert draft.status == "pending_review"
+        assert draft.applied is False
+        db.session.refresh(row)
+        assert row.priority == "medium"
+
+    def test_malformed_json_rejected_without_changing_draft(
+        self, client, staff_headers
+    ):
+        row = _create_request()
+        draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+        headers = {
+            **staff_headers,
+            "Content-Type": "application/json",
+        }
+        for method, path in (
+            ("post", f"/api/triage-drafts/{draft_id}/approve"),
+            ("post", f"/api/triage-drafts/{draft_id}/reject"),
+            ("post", f"/api/triage-drafts/{draft_id}/abandon"),
+        ):
+            resp = getattr(client, method)(
+                path,
+                headers=headers,
+                data="{not-json",
+            )
+            assert resp.status_code == 400, path
+            assert "JSON object" in resp.get_json()["error"]
+
+        draft = db.session.get(TriageDraft, draft_id)
+        assert draft.status == "pending_review"
+        assert draft.applied is False
+        assert draft.decided_by_staff_id is None
+
+        # Omitted body remains allowed for approve/reject/abandon.
+        assert (
+            client.post(
+                f"/api/triage-drafts/{draft_id}/reject",
+                headers=staff_headers,
+            ).status_code
+            == 200
+        )
+
+    def test_decision_paths_roll_back_when_audit_fails(
+        self, client, staff_headers, monkeypatch
+    ):
+        """Draft mutations must not stick if audit recording raises."""
+        import importlib
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("audit write failed")
+
+        # ``app.controllers.llm_bp`` is the Blueprint re-export; patch the module.
+        llm_module = importlib.import_module("app.controllers.llm_bp")
+        monkeypatch.setattr(llm_module, "_record_triage_decision", boom)
+
+        row = _create_request()
+        draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+
+        with pytest.raises(RuntimeError, match="audit write failed"):
+            client.patch(
+                f"/api/triage-drafts/{draft_id}",
+                headers=staff_headers,
+                json={"priority": "high", "decision_note": "edit attempt"},
+            )
+        draft = db.session.get(TriageDraft, draft_id)
+        db.session.refresh(draft)
+        assert draft.status == "pending_review"
+        assert draft.priority == "medium"
+        assert draft.last_edited_by_staff_id is None
+
+        with pytest.raises(RuntimeError, match="audit write failed"):
+            client.post(
+                f"/api/triage-drafts/{draft_id}/approve",
+                headers=staff_headers,
+            )
+        db.session.refresh(draft)
+        db.session.refresh(row)
+        assert draft.status == "pending_review"
+        assert draft.applied is False
+        assert row.priority == "medium"
+
+        with pytest.raises(RuntimeError, match="audit write failed"):
+            client.post(
+                f"/api/triage-drafts/{draft_id}/reject",
+                headers=staff_headers,
+            )
+        db.session.refresh(draft)
+        assert draft.status == "pending_review"
+        assert draft.decided_by_staff_id is None
+
 
 @pytest.fixture
 def us08c_file_db(tmp_path):
