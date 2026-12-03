@@ -378,8 +378,21 @@ abandon.
 
 All require staff Bearer authentication. Reject/abandon responses include
 `request_unchanged`, `bookings_unchanged` and `centres_unchanged` so callers
-can verify live records were left alone. Applying an approved draft to the
-live request is US08c (not implemented here).
+can verify live records were left alone.
+
+### Staff review and override (US08c)
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| PATCH | `/api/triage-drafts/{draft_id}` | Edit a pending draft (no apply) |
+| POST | `/api/triage-drafts/{draft_id}/approve` | Apply category/priority to the request |
+
+Approve requires a non-incomplete pending draft. It updates the support
+request category/priority, marks the draft `approved` / `applied: true`, and
+writes an `AuditLog` row (`triage_approve`) for the staff member. Reject and
+abandon also record `decided_by_staff_id` plus audit actions
+(`triage_rejected` / `triage_abandoned`). Bookings are never changed by these
+endpoints.
 
 ## 12. Running Automated Tests
 
@@ -406,6 +419,10 @@ python -m pytest tests/test_us08a.py -v
 Run US08b tests only:
 
 python -m pytest tests/test_us08b.py -v
+
+Run US08c tests only:
+
+python -m pytest tests/test_us08c.py -v
 
 ## 13. Limitations
 
