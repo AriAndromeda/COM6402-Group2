@@ -335,10 +335,12 @@ Example successful response (200 OK):
 ```json
 {
   "request_id": 1,
+  "draft_id": 12,
   "draft": true,
   "status": "pending_review",
   "applied": false,
   "request_unchanged": true,
+  "bookings_unchanged": true,
   "suggestion": {
     "summary": "Heat Shield case in Bolton: ...",
     "category": "cooling",
@@ -361,7 +363,23 @@ Example successful response (200 OK):
 }
 ```
 
-Staff accept/reject UI and draft isolation are covered by later US08 cards.
+### Draft isolation (US08b)
+
+Triage suggestions are stored in a separate `triage_draft` table. Confirmed
+support requests and bookings are never updated by generate / reject /
+abandon.
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/requests/{id}/triage/drafts` | List drafts for a request |
+| GET | `/api/triage-drafts/{draft_id}` | Fetch one draft |
+| POST | `/api/triage-drafts/{draft_id}/reject` | Mark draft rejected |
+| POST | `/api/triage-drafts/{draft_id}/abandon` | Mark draft abandoned |
+
+All require staff Bearer authentication. Reject/abandon responses include
+`request_unchanged`, `bookings_unchanged` and `centres_unchanged` so callers
+can verify live records were left alone. Applying an approved draft to the
+live request is US08c (not implemented here).
 
 ## 12. Running Automated Tests
 
@@ -384,6 +402,10 @@ python -m pytest tests/test_us13.py -v
 Run US08a tests only:
 
 python -m pytest tests/test_us08a.py -v
+
+Run US08b tests only:
+
+python -m pytest tests/test_us08b.py -v
 
 ## 13. Limitations
 
