@@ -73,7 +73,7 @@ def _get_json(path):
         logger.warning("Flask API unreachable at %s%s", API_BASE, path)
     return None
 
-def _requests_path(status="", priority="", area="", category=""):
+def _requests_path(status="", priority="", area="", category="", q=""):
     """Build /requests path with optional Flask filter query params (US07b)."""
     params = {}
     for key, value in (
@@ -81,25 +81,13 @@ def _requests_path(status="", priority="", area="", category=""):
         ("priority", priority),
         ("area", area),
         ("category", category),
+        ("q", q),
     ):
         if isinstance(value, str) and value.strip():
             params[key] = value.strip()
     if not params:
         return "/requests"
     return f"/requests?{urlencode(params)}"
-
-
-def _apply_search(requests_data, query):
-    """Filter requests whose description contains the search text (case-insensitive)."""
-    if not isinstance(query, str) or not query.strip():
-        return requests_data
-    needle = query.strip().lower()
-    return [
-        row
-        for row in requests_data
-        if needle in str(row.get("description", "")).lower()
-        or needle == str(row.get("id", ""))
-    ]
 
 
 def _get_request_list(path):
@@ -265,21 +253,21 @@ def index(request):
         all_requests = []
 
     # Queue: reuse the full list when no Flask filters are set (avoid a second fetch).
+    # Free-text ``q`` is a Flask API filter (same as status/priority/area).
     api_filters = any(
         isinstance(value, str) and value.strip()
-        for value in (status, priority, area)
+        for value in (status, priority, area, search_query)
     )
     if api_filters:
-        queue_path = _requests_path(status=status, priority=priority, area=area)
+        queue_path = _requests_path(
+            status=status, priority=priority, area=area, q=search_query
+        )
         requests_data = _get_request_list(queue_path)
         if requests_data is None:
             data_unavailable = True
             requests_data = []
     else:
         requests_data = list(all_requests)
-
-    # Optional free-text search is applied in-process after the API result.
-    requests_data = _apply_search(requests_data, search_query)
 
     # Count requests by status (from full dataset).
     total_requests = len(all_requests)

@@ -555,13 +555,34 @@ class TestUs07bSearchableQueue:
             [],  # centres
         ]
 
-        response = self.render_as_staff(self.factory.get("/", data={"q": "water"}))
+        response = self.render_as_staff(self.factory.get("/"))
 
         assert response.status_code == 200
         paths = [call.args[0] for call in mock_get.call_args_list]
         assert paths.count("/requests") == 1
         assert not any("?" in path for path in paths if path.startswith("/requests"))
         assert b"Urgent water assistance" in response.content
+
+    @patch("dashboard.views._get_json")
+    def test_free_text_search_calls_flask_api(self, mock_get):
+        """Dashboard free-text search is forwarded as API q, not post-filtered."""
+        mock_get.side_effect = [
+            self.sample_requests,  # metrics (unfiltered)
+            [self.sample_requests[0]],  # queue filtered by q
+            [],  # centres
+        ]
+
+        response = self.render_as_staff(
+            self.factory.get("/", data={"q": "water"})
+        )
+
+        assert response.status_code == 200
+        paths = [call.args[0] for call in mock_get.call_args_list]
+        filtered = [p for p in paths if p.startswith("/requests?")]
+        assert filtered, "expected a filtered /requests API call for q"
+        assert "q=water" in filtered[0]
+        assert b"Urgent water assistance" in response.content
+        assert b"General welfare check" not in response.content
 
     @patch("dashboard.views._get_json")
     def test_status_priority_area_filters_call_flask_api(self, mock_get):
@@ -593,7 +614,7 @@ class TestUs07bSearchableQueue:
     def test_combined_filters_and_search_match_results(self, mock_get):
         mock_get.side_effect = [
             self.sample_requests,  # metrics (unfiltered)
-            [self.sample_requests[0], self.sample_requests[2]],  # filtered queue
+            [self.sample_requests[0]],  # Flask already applied status/area/q
             [],  # centres
         ]
 
@@ -604,6 +625,12 @@ class TestUs07bSearchableQueue:
         response = self.render_as_staff(request)
 
         assert response.status_code == 200
+        paths = [call.args[0] for call in mock_get.call_args_list]
+        filtered = [p for p in paths if p.startswith("/requests?")]
+        assert filtered
+        assert "status=new" in filtered[0]
+        assert "area=bolton" in filtered[0]
+        assert "q=water" in filtered[0]
         assert b"Urgent water assistance" in response.content
         assert b"General welfare check" not in response.content
         assert b"Cooling centre place needed" not in response.content

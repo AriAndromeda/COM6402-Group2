@@ -80,8 +80,9 @@ def test_repeat_get_refreshes_metrics_with_the_same_filters(staff_browser, flask
         return Mock(status_code=200, **{"json.return_value": payload})
 
     flask_get.side_effect = [
-        api_response([first, other]), api_response([first, other]), api_response([centre]),
-        api_response([first, second, other]), api_response([first, second, other]),
+        # Metrics stay unfiltered; queue includes Flask free-text ``q``.
+        api_response([first, other]), api_response([first]), api_response([centre]),
+        api_response([first, second, other]), api_response([first, second]),
         api_response([{**centre, "spaces_available": 5}]),
     ]
     filters = {"status": "new", "priority": "high", "area": "Bolton", "q": "cooling"}
@@ -100,8 +101,11 @@ def test_repeat_get_refreshes_metrics_with_the_same_filters(staff_browser, flask
     assert b'value="Bolton"' in refreshed.content
     assert b'value="high" selected' in refreshed.content
     assert b'value="new" selected' in refreshed.content
+    filtered_queue = (
+        f"{API_BASE}/requests?status=new&priority=high&area=Bolton&q=cooling"
+    )
     assert [args[0] for args, _ in flask_get.call_args_list] == [
-        f"{API_BASE}/requests", f"{API_BASE}/requests?status=new&priority=high&area=Bolton", f"{API_BASE}/centres",
+        f"{API_BASE}/requests", filtered_queue, f"{API_BASE}/centres",
     ] * 2
 
 

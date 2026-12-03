@@ -306,3 +306,102 @@ def test_invalid_filter_values(client, filters):
     # The current API returns an empty list, not HTTP 400
     assert response.status_code == 200
     assert response.json == []
+
+
+def test_free_text_q_filters_description_case_insensitive(client):
+    """GET /api/requests?q= matches description substrings server-side."""
+    for payload in (
+        {
+            "description": "Urgent water assistance",
+            "category": "welfare",
+            "area": "Bolton",
+        },
+        {
+            "description": "Cooling centre place needed",
+            "category": "cooling",
+            "area": "Manchester",
+        },
+    ):
+        assert client.post("/api/requests", json=payload).status_code == 201
+
+    response = client.get("/api/requests", query_string={"q": "WATER"})
+    assert response.status_code == 200
+    assert len(response.json) == 1
+    assert response.json[0]["description"] == "Urgent water assistance"
+
+
+def test_free_text_q_matches_punctuation_and_request_id(client):
+    """Punctuation in descriptions is searchable; exact id also matches."""
+    created = client.post(
+        "/api/requests",
+        json={
+            "description": "Resident needs water & shade near St Mary's",
+            "category": "welfare",
+            "area": "Bolton",
+        },
+    )
+    assert created.status_code == 201
+    request_id = created.get_json()["id"]
+
+    by_punct = client.get("/api/requests", query_string={"q": "St Mary's"})
+    assert by_punct.status_code == 200
+    assert len(by_punct.json) == 1
+    assert "&" in by_punct.json[0]["description"]
+
+    by_id = client.get("/api/requests", query_string={"q": str(request_id)})
+    assert by_id.status_code == 200
+    assert len(by_id.json) == 1
+    assert by_id.json[0]["id"] == request_id
+
+
+def test_free_text_q_combines_with_other_filters(client):
+    """Free-text q is ANDed with existing enum/area filters."""
+    for payload in (
+        {
+            "description": "Urgent water assistance",
+            "category": "welfare",
+            "area": "Bolton",
+            "priority": "high",
+            "status": "new",
+        },
+        {
+            "description": "Urgent water assistance",
+            "category": "welfare",
+            "area": "Manchester",
+            "priority": "high",
+            "status": "new",
+        },
+        {
+            "description": "General welfare check",
+            "category": "welfare",
+            "area": "Bolton",
+            "priority": "low",
+            "status": "new",
+        },
+    ):
+        assert client.post("/api/requests", json=payload).status_code == 201
+
+    response = client.get(
+        "/api/requests",
+        query_string={"area": "bolton", "q": "water", "priority": "high"},
+    )
+    assert response.status_code == 200
+    assert len(response.json) == 1
+    assert response.json[0]["area"] == "Bolton"
+    assert "water" in response.json[0]["description"].lower()
+
+
+def test_free_text_q_empty_or_whitespace_ignored(client):
+    """Blank q does not narrow the result set."""
+    assert client.post(
+        "/api/requests",
+        json={
+            "description": "Water assistance needed",
+            "category": "welfare",
+            "area": "Bolton",
+        },
+    ).status_code == 201
+
+    response = client.get("/api/requests", query_string={"q": "   "})
+    assert response.status_code == 200
+    assert len(response.json) == 1
