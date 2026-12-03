@@ -3,8 +3,13 @@
 import html
 from datetime import datetime, timezone
 
+# Resolve encrypt/decrypt helpers through the ``app`` package at call time so
+# tests can monkey-patch ``app.encrypt_field`` / ``app.decrypt_field`` exactly
+# as they did against the old monolithic app.py (see test_us19's
+# ``encryption_key`` fixture).
+import app
+
 from app.database import db
-from app.utils.encryption import decrypt_field
 
 
 def encode_for_output(value):
@@ -43,7 +48,7 @@ class SupportRequest(db.Model):
 
     def to_dict(self):
         """Turn a database object into JSON-friendly data."""
-        raw_description = decrypt_field(self.description)
+        raw_description = app.decrypt_field(self.description)
         return {
             "id": self.id,
             "description": encode_for_output(raw_description),

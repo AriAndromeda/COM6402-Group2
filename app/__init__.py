@@ -41,7 +41,12 @@ def create_app(config_overrides=None):
 
     # US19 AC2: Disable debug mode in production to prevent stack trace exposure.
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
-    app.config["PROPAGATE_EXCEPTIONS"] = False  # Hide internal errors from clients.
+    # NOTE: PROPAGATE_EXCEPTIONS is left at its default (None) so Flask falls
+    # back to ``self.testing or self.debug``:
+    #   - tests (TESTING=True): unhandled exceptions propagate to the test
+    #     client (e.g. test_us08d's rollback test expects the RuntimeError);
+    #   - production (debug off): exceptions are swallowed and the generic
+    #     500 handler below responds, keeping internals hidden (US19 AC2).
 
     # 2. Register blueprint controllers (routes layer).
     from app.controllers import requests_bp, centres_bp, bookings_bp, supervisor_bp
@@ -78,6 +83,9 @@ def create_app(config_overrides=None):
 
 # ---------------------------------------------------------------------------
 # Re-export symbols that tests and the CLI expect at module level.
+# The old monolithic app.py exposed these as module-level names, so the
+# package root must keep exposing them: ``from app import generate_staff_token``
+# and friends must continue to work unchanged.
 # ---------------------------------------------------------------------------
 from app.database import db          # noqa: E402 – must come after create_app()
 from app.models import (             # noqa: E402
@@ -87,6 +95,24 @@ from app.models import (             # noqa: E402
     StaffUser,
     AuditLog,
     SecurityAuditLog,
+)
+from app.utils import (              # noqa: E402
+    ALLOWED_CATEGORIES,
+    ALLOWED_PRIORITIES,
+    ALLOWED_STATUSES,
+    ENUM_FIELDS,
+    MAX_AREA_LENGTH,
+    MAX_DESCRIPTION_LENGTH,
+    decrypt_field,
+    encrypt_field,
+    generate_staff_token,
+    log_security_event,
+    encode_for_output,
+    provision_staff,
+    require_staff,
+    require_supervisor,
+    sanitize_input,
+    validate_enum,
 )
 
 # Build the default application so ``python app.py`` and tests work without

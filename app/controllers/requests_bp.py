@@ -4,11 +4,15 @@ from datetime import datetime, timezone
 
 from flask import Blueprint, g, jsonify, request
 
+# Resolve encrypt_field through the ``app`` package at call time so tests can
+# monkey-patch ``app.encrypt_field`` exactly as they did against the old
+# monolithic app.py (see test_us19's ``encryption_key`` fixture).
+import app
+
 from app.database import db
 from app.models.audit_log import AuditLog
 from app.models.support_request import SupportRequest
 from app.utils.auth import require_staff
-from app.utils.encryption import encrypt_field
 from app.utils.security import log_security_event, sanitize_input
 from app.utils.validation import (
     ALLOWED_CATEGORIES,
@@ -121,7 +125,7 @@ def create_request():
 
     # US19 AC3: Encrypt sensitive data at rest.
     record = SupportRequest(
-        description=encrypt_field(desc_raw),
+        description=app.encrypt_field(desc_raw),
         category=cat_clean,
         area=sanitize_input(area_raw),
         priority=priority_clean,
@@ -174,7 +178,7 @@ def update_request(request_id):
                 return jsonify(
                     {"error": f"description must be {MAX_DESCRIPTION_LENGTH} characters or fewer"}
                 ), 400
-            cleaned_values[field_name] = encrypt_field(desc_raw)
+            cleaned_values[field_name] = app.encrypt_field(desc_raw)
 
         elif field_name == "area":
             area_raw = value.strip() if isinstance(value, str) else value
