@@ -11,7 +11,7 @@ Run: python -m pytest tests/test_us05.py -v
 import pytest
 
 
-def test_filter_by_category(client):
+def test_filter_by_category(client, staff_headers):
     """Verify that requests can be filtered by category."""
     response = client.post("/api/requests", json={
         "description": "Water assistance needed",
@@ -28,7 +28,7 @@ def test_filter_by_category(client):
     assert response.status_code == 201
 
     # Retrieve only welfare requests
-    response = client.get("/api/requests?category=welfare")
+    response = client.get("/api/requests?category=welfare", headers=staff_headers)
 
     assert response.status_code == 200
     assert len(response.json) == 1
@@ -36,7 +36,7 @@ def test_filter_by_category(client):
     assert response.json[0]["description"] == "Water assistance needed"
 
 
-def test_filter_by_status(client):
+def test_filter_by_status(client, staff_headers):
     """Verify that requests can be filtered by status."""
     response = client.post("/api/requests", json={
         "description": "Water assistance needed",
@@ -55,7 +55,7 @@ def test_filter_by_status(client):
     assert response.status_code == 201
 
     # Retrieve only requests that are in progress
-    response = client.get("/api/requests?status=in%20progress")
+    response = client.get("/api/requests?status=in%20progress", headers=staff_headers)
 
     assert response.status_code == 200
     assert len(response.json) == 1
@@ -63,7 +63,7 @@ def test_filter_by_status(client):
     assert response.json[0]["description"] == "Cooling assistance required"
 
 
-def test_filter_by_priority(client):
+def test_filter_by_priority(client, staff_headers):
     """Verify that requests can be filtered by priority."""
     response = client.post("/api/requests", json={
         "description": "Urgent water assistance",
@@ -82,7 +82,7 @@ def test_filter_by_priority(client):
     assert response.status_code == 201
 
     # Retrieve only high-priority requests
-    response = client.get("/api/requests?priority=high")
+    response = client.get("/api/requests?priority=high", headers=staff_headers)
 
     assert response.status_code == 200
     assert len(response.json) == 1
@@ -90,7 +90,7 @@ def test_filter_by_priority(client):
     assert response.json[0]["description"] == "Urgent water assistance"
 
 
-def test_filter_by_area(client):
+def test_filter_by_area(client, staff_headers):
     """Verify case-insensitive filtering by geographical area."""
     response = client.post("/api/requests", json={
         "description": "Water assistance needed",
@@ -107,7 +107,7 @@ def test_filter_by_area(client):
     assert response.status_code == 201
 
     # Lowercase search should match the stored value "Bolton"
-    response = client.get("/api/requests?area=bolton")
+    response = client.get("/api/requests?area=bolton", headers=staff_headers)
 
     assert response.status_code == 200
     assert len(response.json) == 1
@@ -115,7 +115,7 @@ def test_filter_by_area(client):
     assert response.json[0]["description"] == "Water assistance needed"
 
 
-def test_combined_filters(client):
+def test_combined_filters(client, staff_headers):
     """Verify that all four filters work together."""
     requests = [
         {
@@ -152,8 +152,9 @@ def test_combined_filters(client):
             "category": "welfare",
             "area": "bolton",
             "priority": "high",
-            "status": "new"
-        }
+            "status": "new",
+        },
+        headers=staff_headers,
     )
 
     assert response.status_code == 200
@@ -183,7 +184,7 @@ def test_health_check(client):
         }
     ]
 )
-def test_filters_with_no_matching_results(client, filters):
+def test_filters_with_no_matching_results(client, staff_headers, filters):
     """Verify that searches without matches return an empty list."""
     response = client.post("/api/requests", json={
         "description": "Water assistance needed",
@@ -196,7 +197,8 @@ def test_filters_with_no_matching_results(client, filters):
 
     response = client.get(
         "/api/requests",
-        query_string=filters
+        query_string=filters,
+        headers=staff_headers,
     )
 
     assert response.status_code == 200
@@ -230,7 +232,7 @@ def test_filters_with_no_matching_results(client, filters):
     ]
 )
 def test_multiple_filter_combinations(
-    client, filters, expected_descriptions
+    client, staff_headers, filters, expected_descriptions
 ):
     """Verify two-, three- and four-parameter filter combinations."""
     requests = [
@@ -263,7 +265,8 @@ def test_multiple_filter_combinations(
 
     response = client.get(
         "/api/requests",
-        query_string=filters
+        query_string=filters,
+        headers=staff_headers,
     )
 
     assert response.status_code == 200
@@ -287,7 +290,7 @@ def test_multiple_filter_combinations(
         {"area": "NonexistentArea"}
     ]
 )
-def test_invalid_filter_values(client, filters):
+def test_invalid_filter_values(client, staff_headers, filters):
     """Verify existing behaviour for unsupported filter values."""
     response = client.post("/api/requests", json={
         "description": "Water assistance needed",
@@ -300,7 +303,8 @@ def test_invalid_filter_values(client, filters):
 
     response = client.get(
         "/api/requests",
-        query_string=filters
+        query_string=filters,
+        headers=staff_headers,
     )
 
     # The current API returns an empty list, not HTTP 400
@@ -308,7 +312,9 @@ def test_invalid_filter_values(client, filters):
     assert response.json == []
 
 
-def test_free_text_q_filters_description_case_insensitive(client):
+def test_free_text_q_filters_description_case_insensitive(
+    client, staff_headers
+):
     """GET /api/requests?q= matches description substrings server-side."""
     for payload in (
         {
@@ -324,13 +330,19 @@ def test_free_text_q_filters_description_case_insensitive(client):
     ):
         assert client.post("/api/requests", json=payload).status_code == 201
 
-    response = client.get("/api/requests", query_string={"q": "WATER"})
+    response = client.get(
+        "/api/requests",
+        query_string={"q": "WATER"},
+        headers=staff_headers,
+    )
     assert response.status_code == 200
     assert len(response.json) == 1
     assert response.json[0]["description"] == "Urgent water assistance"
 
 
-def test_free_text_q_matches_punctuation_and_request_id(client):
+def test_free_text_q_matches_punctuation_and_request_id(
+    client, staff_headers
+):
     """Punctuation in descriptions is searchable; exact id also matches."""
     created = client.post(
         "/api/requests",
@@ -343,18 +355,26 @@ def test_free_text_q_matches_punctuation_and_request_id(client):
     assert created.status_code == 201
     request_id = created.get_json()["id"]
 
-    by_punct = client.get("/api/requests", query_string={"q": "St Mary's"})
+    by_punct = client.get(
+        "/api/requests",
+        query_string={"q": "St Mary's"},
+        headers=staff_headers,
+    )
     assert by_punct.status_code == 200
     assert len(by_punct.json) == 1
     assert "&" in by_punct.json[0]["description"]
 
-    by_id = client.get("/api/requests", query_string={"q": str(request_id)})
+    by_id = client.get(
+        "/api/requests",
+        query_string={"q": str(request_id)},
+        headers=staff_headers,
+    )
     assert by_id.status_code == 200
     assert len(by_id.json) == 1
     assert by_id.json[0]["id"] == request_id
 
 
-def test_free_text_q_combines_with_other_filters(client):
+def test_free_text_q_combines_with_other_filters(client, staff_headers):
     """Free-text q is ANDed with existing enum/area filters."""
     for payload in (
         {
@@ -384,6 +404,7 @@ def test_free_text_q_combines_with_other_filters(client):
     response = client.get(
         "/api/requests",
         query_string={"area": "bolton", "q": "water", "priority": "high"},
+        headers=staff_headers,
     )
     assert response.status_code == 200
     assert len(response.json) == 1
@@ -391,7 +412,7 @@ def test_free_text_q_combines_with_other_filters(client):
     assert "water" in response.json[0]["description"].lower()
 
 
-def test_free_text_q_empty_or_whitespace_ignored(client):
+def test_free_text_q_empty_or_whitespace_ignored(client, staff_headers):
     """Blank q does not narrow the result set."""
     assert client.post(
         "/api/requests",
@@ -402,6 +423,10 @@ def test_free_text_q_empty_or_whitespace_ignored(client):
         },
     ).status_code == 201
 
-    response = client.get("/api/requests", query_string={"q": "   "})
+    response = client.get(
+        "/api/requests",
+        query_string={"q": "   "},
+        headers=staff_headers,
+    )
     assert response.status_code == 200
     assert len(response.json) == 1

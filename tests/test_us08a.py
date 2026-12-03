@@ -443,7 +443,7 @@ class TestTriageEndpoint:
         assert row.status == before["status"]
         assert row.area == before["area"]
 
-        get_resp = client.get(f"/api/requests/{row.id}")
+        get_resp = client.get(f"/api/requests/{row.id}", headers=staff_headers)
         assert get_resp.status_code == 200
         stored = get_resp.get_json()
         assert stored["category"] == before["category"]

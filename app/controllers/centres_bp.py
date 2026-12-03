@@ -73,9 +73,10 @@ def create_centre():
 
 
 # ---------------------------------------------------------------------------
-# READ — list all centres (public).
+# READ — list all centres (staff-only; GDPR / production).
 # ---------------------------------------------------------------------------
 @bp.route("", methods=["GET"])
+@require_staff("staff", "supervisor")
 def list_centres():
     records = db.session.scalars(
         db.select(CoolingCentre).order_by(CoolingCentre.id)
@@ -84,9 +85,10 @@ def list_centres():
 
 
 # ---------------------------------------------------------------------------
-# READ — one centre by ID (public).
+# READ — one centre by ID (staff-only).
 # ---------------------------------------------------------------------------
 @bp.route("/<int:centre_id>", methods=["GET"])
+@require_staff("staff", "supervisor")
 def get_centre(centre_id):
     record = db.session.get(CoolingCentre, centre_id)
     if record is None:
