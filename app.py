@@ -24,6 +24,8 @@ security event logging for failed auth, rejected inputs, and access denials.
 """
 
 import hashlib
+import html
+import json
 import logging
 import os
 import secrets
@@ -335,7 +337,161 @@ class SecurityAuditLog(db.Model):
     timestamp = db.Column(db.DateTime(timezone=True), nullable=False)
 
 
-    # US06 - Staff authentication and authorisation
+# US08b – AI triage drafts stored separately from confirmed requests/bookings.
+class TriageDraft(db.Model):
+    """Persisted AI triage suggestion that never auto-applies to live records."""
+
+    __tablename__ = "triage_draft"
+
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(
+        db.Integer,
+        db.ForeignKey("support_request.id"),
+        nullable=False,
+        index=True,
+    )
+    summary = db.Column(db.Text, nullable=False)
+    category = db.Column(db.String(50), nullable=False)
+    priority = db.Column(db.String(20), nullable=False)
+    rationale = db.Column(db.Text, nullable=False)
+    support_option = db.Column(db.Text, nullable=False)
+    incomplete = db.Column(db.Boolean, nullable=False, default=False)
+    missing_fields_json = db.Column(db.Text, nullable=False, default="[]")
+    # pending_review | rejected | abandoned — never "applied" in US08b.
+    status = db.Column(db.String(20), nullable=False, default="pending_review")
+    applied = db.Column(db.Boolean, nullable=False, default=False)
+    provider = db.Column(db.String(40), nullable=True)
+    mode = db.Column(db.String(20), nullable=True)
+    model = db.Column(db.String(80), nullable=True)
+    simulated = db.Column(db.Boolean, nullable=False, default=True)
+    is_live = db.Column(db.Boolean, nullable=False, default=False)
+    generation_path = db.Column(db.String(60), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    updated_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        now = datetime.now(timezone.utc)
+        if self.created_at is None:
+            self.created_at = now
+        if self.updated_at is None:
+            self.updated_at = now
+
+    @property
+    def missing_fields(self):
+        try:
+            data = json.loads(self.missing_fields_json or "[]")
+        except json.JSONDecodeError:
+            return []
+        return data if isinstance(data, list) else []
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "request_id": self.request_id,
+            "summary": self.summary,
+            "category": self.category,
+            "priority": self.priority,
+            "rationale": self.rationale,
+            "support_option": self.support_option,
+            "incomplete": bool(self.incomplete),
+            "missing_fields": self.missing_fields,
+            "draft": True,
+            "status": self.status,
+            "applied": bool(self.applied),
+            "provider": self.provider,
+            "mode": self.mode,
+            "model": self.model,
+            "simulated": bool(self.simulated),
+            "is_live": bool(self.is_live),
+            "generation_path": self.generation_path,
+            "created_at": str(self.created_at),
+            "updated_at": str(self.updated_at),
+        }
+
+
+def _snapshot_request(record):
+    return {
+        "description": record.description,
+        "category": record.category,
+        "area": record.area,
+        "priority": record.priority,
+        "status": record.status,
+        "updated_at": str(record.updated_at),
+    }
+
+
+def _snapshot_booking(booking):
+    return {
+        "id": booking.id,
+        "request_id": booking.request_id,
+        "centre_id": booking.centre_id,
+        "booking_date": booking.booking_date,
+        "booking_time": booking.booking_time,
+        "spaces_required": booking.spaces_required,
+        "status": booking.status,
+    }
+
+
+def _persist_triage_draft(request_id, suggestion):
+    """Store a generated suggestion as an isolated draft row."""
+    draft = TriageDraft(
+        request_id=request_id,
+        summary=suggestion.get("summary", ""),
+        category=suggestion.get("category", "welfare"),
+        priority=suggestion.get("priority", "medium"),
+        rationale=suggestion.get("rationale", ""),
+        support_option=suggestion.get("support_option", ""),
+        incomplete=bool(suggestion.get("incomplete")),
+        missing_fields_json=json.dumps(list(suggestion.get("missing_fields") or [])),
+        status="pending_review",
+        applied=False,
+        provider=suggestion.get("provider"),
+        mode=suggestion.get("mode"),
+        model=suggestion.get("model"),
+        simulated=bool(suggestion.get("simulated", True)),
+        is_live=bool(suggestion.get("is_live", False)),
+        generation_path=suggestion.get("generation_path"),
+    )
+    db.session.add(draft)
+    db.session.commit()
+    return draft
+
+
+def _close_triage_draft(draft, new_status):
+    """Mark a draft rejected/abandoned without touching live records.
+
+    Uses a conditional UPDATE so only one concurrent close can win when two
+    staff reject/abandon the same pending draft at once (US08b review).
+    """
+    if draft.status == new_status and draft.applied is False:
+        return draft, False
+
+    now = datetime.now(timezone.utc)
+    result = db.session.execute(
+        update(TriageDraft)
+        .where(
+            TriageDraft.id == draft.id,
+            TriageDraft.status == "pending_review",
+        )
+        .values(
+            status=new_status,
+            applied=False,
+            updated_at=now,
+        )
+    )
+
+    if result.rowcount != 1:
+        db.session.rollback()
+        db.session.refresh(draft)
+        return draft, None
+
+    db.session.commit()
+    db.session.refresh(draft)
+    return draft, True
+
+
+# US06 - Staff authentication and authorisation
 
 def require_staff(*allowed_roles):
     """Restrict an endpoint to authenticated, authorised staff."""
@@ -923,28 +1079,27 @@ def llm_generate():
     return jsonify(result)
 
 
-# US08a – AI triage draft (staff review only; never auto-applies).
+# US08a/US08b – AI triage draft (staff review only; never auto-applies).
 @app.post("/api/requests/<int:request_id>/triage")
 @require_staff("staff", "supervisor")
 def triage_support_request(request_id):
     """Generate an AI triage *draft* for a support request.
 
-    Returns summary, category, priority, rationale and support option for
-    staff review. Does not modify the stored support request.
+    Persists the suggestion in ``triage_draft`` (US08b isolation). Does not
+    modify the stored support request or any bookings.
     """
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Support request not found"}), 404
 
     # Snapshot fields before triage so tests can prove nothing was applied.
-    before = {
-        "description": record.description,
-        "category": record.category,
-        "area": record.area,
-        "priority": record.priority,
-        "status": record.status,
-        "updated_at": str(record.updated_at),
-    }
+    before = _snapshot_request(record)
+    bookings_before = [
+        _snapshot_booking(b)
+        for b in db.session.scalars(
+            db.select(Booking).where(Booking.request_id == request_id)
+        ).all()
+    ]
 
     draft_input = {
         "description": decrypt_field(record.description),
@@ -954,28 +1109,30 @@ def triage_support_request(request_id):
         "status": record.status,
     }
     suggestion = generate_triage_draft(draft_input)
+    draft_row = _persist_triage_draft(request_id, suggestion)
 
-    # Re-load and confirm the persisted row is unchanged.
+    # Re-load and confirm the persisted request/bookings are unchanged.
     db.session.refresh(record)
-    after = {
-        "description": record.description,
-        "category": record.category,
-        "area": record.area,
-        "priority": record.priority,
-        "status": record.status,
-        "updated_at": str(record.updated_at),
-    }
-    unchanged = before == after
+    after = _snapshot_request(record)
+    bookings_after = [
+        _snapshot_booking(b)
+        for b in db.session.scalars(
+            db.select(Booking).where(Booking.request_id == request_id)
+        ).all()
+    ]
+    unchanged = before == after and bookings_before == bookings_after
 
     # Provider/mode/simulated come from the adapter call inside triage — not
     # from a separate status lookup that could disagree with how the draft
     # was actually produced.
     return jsonify({
         "request_id": record.id,
+        "draft_id": draft_row.id,
         "draft": True,
         "status": "pending_review",
         "applied": False,
         "request_unchanged": unchanged,
+        "bookings_unchanged": unchanged,
         "suggestion": {
             key: suggestion[key]
             for key in (
@@ -1000,7 +1157,114 @@ def triage_support_request(request_id):
         "generation_path": suggestion.get("generation_path"),
         "review_note": (
             "Draft only — staff must review before any category, priority, "
-            "or support action is confirmed."
+            "or support action is confirmed. Stored separately from the "
+            "confirmed request (US08b)."
+        ),
+    })
+
+
+@app.get("/api/requests/<int:request_id>/triage/drafts")
+@require_staff("staff", "supervisor")
+def list_triage_drafts(request_id):
+    """List isolated triage drafts for a support request (US08b)."""
+    record = db.session.get(SupportRequest, request_id)
+    if record is None:
+        return jsonify({"error": "Support request not found"}), 404
+
+    drafts = db.session.scalars(
+        db.select(TriageDraft)
+        .where(TriageDraft.request_id == request_id)
+        .order_by(TriageDraft.id.desc())
+    ).all()
+    return jsonify({
+        "request_id": request_id,
+        "count": len(drafts),
+        "drafts": [d.to_dict() for d in drafts],
+    })
+
+
+@app.get("/api/triage-drafts/<int:draft_id>")
+@require_staff("staff", "supervisor")
+def get_triage_draft(draft_id):
+    """Fetch one isolated triage draft (US08b)."""
+    draft = db.session.get(TriageDraft, draft_id)
+    if draft is None:
+        return jsonify({"error": "Triage draft not found"}), 404
+    return jsonify(draft.to_dict())
+
+
+@app.post("/api/triage-drafts/<int:draft_id>/reject")
+@require_staff("staff", "supervisor")
+def reject_triage_draft(draft_id):
+    """Reject a draft without changing the confirmed request or bookings."""
+    return _finalise_triage_draft(draft_id, "rejected")
+
+
+@app.post("/api/triage-drafts/<int:draft_id>/abandon")
+@require_staff("staff", "supervisor")
+def abandon_triage_draft(draft_id):
+    """Abandon a draft without changing the confirmed request or bookings."""
+    return _finalise_triage_draft(draft_id, "abandoned")
+
+
+def _finalise_triage_draft(draft_id, new_status):
+    draft = db.session.get(TriageDraft, draft_id)
+    if draft is None:
+        return jsonify({"error": "Triage draft not found"}), 404
+
+    record = db.session.get(SupportRequest, draft.request_id)
+    before = _snapshot_request(record) if record is not None else None
+    bookings_before = [
+        _snapshot_booking(b)
+        for b in db.session.scalars(
+            db.select(Booking).where(Booking.request_id == draft.request_id)
+        ).all()
+    ]
+    centres_before = {}
+    for booking in bookings_before:
+        centre = db.session.get(CoolingCentre, booking["centre_id"])
+        if centre is not None:
+            centres_before[centre.id] = centre.spaces_available
+
+    draft, changed = _close_triage_draft(draft, new_status)
+    if changed is None:
+        return jsonify({
+            "error": (
+                f"Draft is already '{draft.status}' and cannot become "
+                f"'{new_status}'"
+            ),
+            "draft": draft.to_dict(),
+            "applied": False,
+        }), 409
+
+    if record is not None:
+        db.session.refresh(record)
+    after = _snapshot_request(record) if record is not None else None
+    bookings_after = [
+        _snapshot_booking(b)
+        for b in db.session.scalars(
+            db.select(Booking).where(Booking.request_id == draft.request_id)
+        ).all()
+    ]
+    centres_after = {}
+    for booking in bookings_after:
+        centre = db.session.get(CoolingCentre, booking["centre_id"])
+        if centre is not None:
+            centres_after[centre.id] = centre.spaces_available
+
+    return jsonify({
+        "draft_id": draft.id,
+        "request_id": draft.request_id,
+        "status": draft.status,
+        "applied": False,
+        "changed": changed,
+        "request_unchanged": before == after,
+        "bookings_unchanged": bookings_before == bookings_after,
+        "centres_unchanged": centres_before == centres_after,
+        "draft": draft.to_dict(),
+        "review_note": (
+            f"Draft marked {new_status}. Confirmed request and booking "
+            "records were left unchanged."
         ),
     })
 
