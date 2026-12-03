@@ -112,13 +112,17 @@ def create_booking():
 
         result = booking.to_dict()
         # US10: indicate manual mode when AI service is unavailable.
+        # Default to "manual" (AI down) and only switch to "normal" if we can
+        # confirm the live adapter is operational — never let status checks
+        # break booking creation.
+        result["mode"] = "manual"
         try:
-            from llm_adapter import get_adapter
-            adapter_status = get_adapter().public_status()
-            if adapter_status.get("mode") == "mock":
-                result["mode"] = "manual"
-        except Exception:  # noqa: BLE001 — never let status checks break bookings.
-            result["mode"] = "manual"
+            import llm_adapter as _llm_mod
+            status = _llm_mod.get_adapter().public_status()
+            if status.get("mode") == "live":
+                result["mode"] = "normal"
+        except Exception:  # noqa: BLE001
+            pass
         return jsonify(result), 201
 
     except Exception:
