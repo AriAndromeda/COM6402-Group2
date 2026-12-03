@@ -3,6 +3,8 @@
 import logging
 import os
 import re
+from datetime import datetime, timezone as datetime_timezone
+from statistics import median
 from urllib.parse import urlencode
 
 import requests
@@ -20,6 +22,8 @@ from django.views.decorators.http import require_http_methods, require_safe
 
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
+OUTSTANDING_REQUEST_STATUSES = ("new", "in progress")
+MIN_WAIT_OBSERVATIONS = 5
 
 # Base URL for the Flask backend API (readable via DJANGO_FLASK_API_URL env var).
 API_BASE = os.environ.get(
@@ -61,7 +65,8 @@ def public_home(request):
 def _get_json(path):
     """Fetch JSON from the Flask API, or return None on failure."""
     try:
-        resp = requests.get(f"{API_BASE}{path}", timeout=5)
+        params = {"include": "first_started_at"} if path == "/requests" else None
+        resp = requests.get(f"{API_BASE}{path}", params=params, timeout=5)
         if resp.status_code == 200:
             return resp.json()
     except (requests.RequestException, ValueError):
@@ -95,6 +100,126 @@ def _apply_search(requests_data, query):
         if needle in str(row.get("description", "")).lower()
         or needle == str(row.get("id", ""))
     ]
+
+
+def _get_request_list(path):
+    rows = _get_json(path)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
+        for row in rows
+    ):
+        return None
+    return rows
+
+
+def _normalise_request_area(row):
+    """Trim the API's plain-text area, leaving escaping to the template."""
+    area = row.get("area")
+    return area.strip() if isinstance(area, str) else ""
+
+
+def _support_demand(rows):
+    """Count the full queue by case-insensitive area and request category."""
+    groups = {}
+    for row in rows:
+        area = _normalise_request_area(row)
+        category = row.get("category")
+        status = row.get("status")
+        if (
+            not area
+            or not isinstance(category, str) or not category.strip()
+            or status not in ALLOWED_REQUEST_STATUSES
+        ):
+            return None
+
+        category = category.strip()
+        key = (area.casefold(), category)
+        group = groups.setdefault(
+            key, {"area": area, "category": category, "total": 0, "outstanding": 0}
+        )
+        group["total"] += 1
+        group["outstanding"] += status in OUTSTANDING_REQUEST_STATUSES
+    return [groups[key] for key in sorted(groups)]
+
+
+def _wait_minutes(row, now):
+    created = row.get("created_at")
+    started = row.get("first_started_at")
+    if not all(
+        isinstance(value, str) and len(value) >= 19 and value[10] in (" ", "T")
+        for value in (created, started)
+    ):
+        return None
+    try:
+        created = datetime.fromisoformat(created)
+        started = datetime.fromisoformat(started)
+        # Existing creation timestamps have no offset but were written in UTC.
+        if created.utcoffset() is None:
+            created = created.replace(tzinfo=datetime_timezone.utc)
+        if started.utcoffset() is not None and created <= started <= now:
+            return (started - created).total_seconds() / 60
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _waiting_times(rows, now):
+    """Report historical time to first processing for areas with new requests."""
+    groups = {}
+    for row in rows:
+        area = _normalise_request_area(row)
+        status = row.get("status")
+        if not area or status not in ALLOWED_REQUEST_STATUSES:
+            return None
+        group = groups.setdefault(
+            area.casefold(), {"area": area, "pending": 0, "observations": []}
+        )
+        group["pending"] += status == "new"
+        minutes = _wait_minutes(row, now)
+        if minutes is not None:
+            group["observations"].append(minutes)
+
+    estimates = []
+    for _, group in sorted(groups.items()):
+        if group["pending"]:
+            observations = group["observations"]
+            estimates.append({
+                "area": group["area"],
+                "pending": group["pending"],
+                "sample_size": len(observations),
+                "minutes": median(observations) if len(observations) >= MIN_WAIT_OBSERVATIONS else None,
+            })
+    return estimates
+
+
+def _centre_occupancy(rows):
+    if not isinstance(rows, list):
+        return None
+
+    centres = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        capacity = row.get("capacity")
+        available = row.get("spaces_available")
+        if (
+            type(capacity) is not int or capacity <= 0
+            or type(available) is not int or not 0 <= available <= capacity
+        ):
+            return None
+
+        occupied = capacity - available
+        status = row.get("status")
+        status = status.casefold() if isinstance(status, str) else ""
+        if status == "open" and available == 0:
+            status = "full"
+        centres.append({
+            **row,
+            "status": status if status in ("open", "full", "closed") else "unknown",
+            "occupied": occupied,
+            "utilisation_pct": round(occupied / capacity * 100, 1),
+        })
+    return centres
 
 
 def _dashboard_refresh_seconds():
@@ -131,9 +256,12 @@ def index(request):
         for value in (status, priority, area, search_query)
     )
     # Metrics stay based on the full queue (US07a behaviour).
-    all_requests = _get_json("/requests")
-    data_unavailable = not isinstance(all_requests, list)
-    if data_unavailable:
+    all_requests = _get_request_list("/requests")
+    demand = None if all_requests is None else _support_demand(all_requests)
+    now = timezone.now()
+    waiting_times = None if all_requests is None else _waiting_times(all_requests, now)
+    data_unavailable = demand is None or waiting_times is None
+    if all_requests is None:
         all_requests = []
 
     # Queue: reuse the full list when no Flask filters are set (avoid a second fetch).
@@ -143,8 +271,8 @@ def index(request):
     )
     if api_filters:
         queue_path = _requests_path(status=status, priority=priority, area=area)
-        requests_data = _get_json(queue_path)
-        if not isinstance(requests_data, list):
+        requests_data = _get_request_list(queue_path)
+        if requests_data is None:
             data_unavailable = True
             requests_data = []
     else:
@@ -163,37 +291,17 @@ def index(request):
     outstanding_count = new_count + in_progress_count
 
     # Fetch cooling centres from Flask API.
-    centres_data = _get_json("/centres")
-    if not isinstance(centres_data, list):
+    centres = _centre_occupancy(_get_json("/centres"))
+    centres_unavailable = centres is None
+    if centres_unavailable:
         data_unavailable = True
-        centres_data = []
+        centres = []
 
-    # Build centre availability list with capacity info.
-    centres = []
-    total_capacity = 0
-    total_available = 0
-    for c in centres_data:
-        capacity = c.get("capacity", 0)
-        available = c.get("spaces_available", 0)
-        used = capacity - available
-        utilisation = (used / capacity * 100) if capacity > 0 else 0
-        total_capacity += capacity
-        total_available += available
-        centres.append({
-            "id": c.get("id"),
-            "name": c.get("name", ""),
-            "area": c.get("area", ""),
-            "capacity": capacity,
-            "spaces_available": available,
-            "opening_hours": c.get("opening_hours", ""),
-            "status": c.get("status", ""),
-            "utilisation_pct": round(utilisation, 1),
-        })
-
-    # Compute overall utilisation percentage.
-    total_used = total_capacity - total_available
+    total_capacity = sum(centre["capacity"] for centre in centres)
+    total_available = sum(centre["spaces_available"] for centre in centres)
+    total_occupied = total_capacity - total_available
     overall_utilisation = (
-        round((total_used / total_capacity * 100), 1) if total_capacity > 0 else 0.0
+        round((total_occupied / total_capacity * 100), 1) if total_capacity > 0 else 0.0
     )
 
     context = {
@@ -203,13 +311,20 @@ def index(request):
         "in_progress_count": in_progress_count,
         "completed_count": completed_count,
         "requests_data": requests_data,
+        "demand": demand,
+        "demand_unavailable": demand is None,
+        "waiting_times": waiting_times,
+        "waiting_times_unavailable": waiting_times is None,
+        "min_wait_observations": MIN_WAIT_OBSERVATIONS,
         "centres": centres,
+        "centres_unavailable": centres_unavailable,
         "total_capacity": total_capacity,
+        "total_occupied": total_occupied,
         "total_available": total_available,
         "overall_utilisation_pct": overall_utilisation,
         "refresh_seconds": _dashboard_refresh_seconds(),
         "data_unavailable": data_unavailable,
-        "updated_at": timezone.now(),
+        "updated_at": now,
         # US07b form state
         "filter_status": status,
         "filter_priority": priority,
