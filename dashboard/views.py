@@ -18,7 +18,7 @@ from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_http_methods, require_safe
+from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
@@ -392,6 +392,131 @@ def get_staff_api_token(user):
 
     return os.environ.get(variable_name)
 
+
+def _duplicate_staff_token(user):
+    if not user.is_active or not user.groups.filter(name="Heat Shield Staff").exists():
+        raise PermissionDenied("You are not authorised to review duplicate requests.")
+    return get_staff_api_token(user)
+
+
+DUPLICATE_API_UNAVAILABLE = "The duplicate review service is unavailable."
+
+
+def _duplicate_api(token, path, payload=None):
+    if not token:
+        return None, "Staff API authorisation is unavailable.", 503
+    try:
+        url = f"{API_BASE}{path}"
+        headers = {"Authorization": f"Bearer {token}"}
+        response = (requests.get(url, headers=headers, timeout=5) if payload is None
+                    else requests.post(url, headers=headers, json=payload, timeout=5))
+        if response.status_code == 200:
+            return response.json(), None, 200
+        if response.status_code in (400, 404, 409):
+            error = response.json().get("error")
+            if isinstance(error, str):
+                return None, error, response.status_code
+        if response.status_code in (401, 403):
+            return None, "Staff API authorisation was rejected.", 403
+    except (requests.RequestException, ValueError, AttributeError):
+        logger.warning("Duplicate review API request failed")
+    return None, DUPLICATE_API_UNAVAILABLE, 503
+
+
+def _duplicate_has_id(row, key="id"):
+    return isinstance(row, dict) and type(row.get(key)) is int and row[key] > 0
+
+
+def _valid_duplicate_submissions(rows):
+    return isinstance(rows, list) and all(
+        _duplicate_has_id(row)
+        and isinstance(row.get("bookings", []), list)
+        and all(_duplicate_has_id(booking) for booking in row.get("bookings", []))
+        for row in rows
+    )
+
+
+def _valid_duplicate_queue(queue):
+    return isinstance(queue, list) and all(
+        _duplicate_has_id(flag)
+        and _valid_duplicate_submissions(flag.get("requests"))
+        and all(_valid_duplicate_submissions(row.get("originals", [])) for row in flag["requests"])
+        for flag in queue
+    )
+
+
+def _duplicate_history_data(token, request_id):
+    history, error, status = _duplicate_api(token, f"/requests/{request_id}/duplicate-history")
+    if status == 200 and (
+        not _duplicate_has_id(history, "canonical_id")
+        or not _valid_duplicate_submissions(history.get("requests"))
+    ):
+        return None, DUPLICATE_API_UNAVAILABLE, 503
+    return history, error, status
+
+
+@never_cache
+@login_required
+@require_http_methods(["GET", "HEAD", "POST"])
+def duplicates(request):
+    token = _duplicate_staff_token(request.user)
+    error, status = None, 200
+    if request.method == "POST":
+        action = request.POST.get("decision")
+        try:
+            flag_id = int(request.POST.get("flag_id", ""))
+            if flag_id < 1 or action not in ("accept", "reject"):
+                raise ValueError
+            payload = ({"canonical_id": int(request.POST.get("canonical_id", "")),
+                        "review_token": request.POST.get("review_token")}
+                       if action == "accept" else {"reason": request.POST.get("reason")})
+        except ValueError:
+            error, status = "Select a valid duplicate review action and request.", 400
+        else:
+            decision, error, status = _duplicate_api(token, f"/duplicate-flags/{flag_id}/{action}", payload)
+            if status == 200:
+                if action == "reject":
+                    return redirect("dashboard:duplicates")
+                if _duplicate_has_id(decision, "canonical_id") and decision["canonical_id"] == payload["canonical_id"]:
+                    return redirect("dashboard:duplicate_history", request_id=decision["canonical_id"])
+                error, status = DUPLICATE_API_UNAVAILABLE, 503
+    queue, queue_error, queue_status = _duplicate_api(token, "/duplicate-flags")
+    if queue_status == 200 and not _valid_duplicate_queue(queue):
+        queue, queue_error, queue_status = [], DUPLICATE_API_UNAVAILABLE, 503
+    return render(request, "dashboard/duplicates.html", {
+        "flags": queue or [],
+        "error": error or queue_error,
+    }, status=status if error else queue_status)
+
+
+@never_cache
+@login_required
+@require_safe
+def duplicate_history(request, request_id):
+    token = _duplicate_staff_token(request.user)
+    history, error, status = _duplicate_history_data(token, request_id)
+    return render(request, "dashboard/duplicate_history.html", {
+        "history": history, "error": error,
+    }, status=status)
+
+
+@never_cache
+@login_required
+@require_POST
+def cancel_duplicate_booking(request, request_id, booking_id):
+    token = _duplicate_staff_token(request.user)
+    _, error, status = _duplicate_api(
+        token, f"/requests/{request_id}/duplicate-history/bookings/{booking_id}/cancel",
+        {"reason": request.POST.get("reason")},
+    )
+    if status == 200:
+        return redirect("dashboard:duplicate_history", request_id=request_id)
+    history, _, _ = _duplicate_history_data(token, request_id)
+    return render(request, "dashboard/duplicate_history.html", {
+        "history": history, "error": error,
+    }, status=status)
+
+
 def update_request_status(user, request_id, new_status):
     """Update a support request through the authenticated Flask API."""
 
@@ -426,6 +551,8 @@ def update_request_status(user, request_id, new_status):
 
     if response.status_code == 400:
         return False, "The requested status was rejected."
+    if response.status_code == 409:
+        return False, "This request is no longer active. Use its linked submission history to find the active request."
 
     return False, "Unable to update the request."
 

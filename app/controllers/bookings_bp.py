@@ -3,6 +3,7 @@
 from flask import Blueprint, g, jsonify, request
 from sqlalchemy import update
 
+from app.controllers.duplicates_bp import _duplicate_error
 from app.database import db
 from app.models.audit_log import AuditLog
 from app.models.booking import Booking
@@ -18,7 +19,7 @@ bp = Blueprint("bookings", __name__, url_prefix="/api/bookings")
 @bp.route("", methods=["POST"])
 @require_staff("staff", "supervisor")
 def create_booking():
-    from app.models.support_request import SupportRequest
+    from app.models.support_request import SupportRequest, _lock_active_request
     from app.models.cooling_centre import CoolingCentre
 
     data = request.get_json(silent=True)
@@ -62,6 +63,8 @@ def create_booking():
     # Happy-path booking: centre must be open with enough remaining spaces.
     # US08d: Atomically check and reserve available capacity.
     try:
+        if not _lock_active_request(request_id):
+            return _duplicate_error("Use the active canonical request")
         result = db.session.execute(
             update(CoolingCentre)
             .where(

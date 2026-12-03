@@ -93,6 +93,7 @@
 
 <div class="field">
     <h2>Update Request Status</h2>
+    <p><a href="{% url 'dashboard:duplicate_history' support_request.id %}">View linked submissions and bookings</a></p>
 
     {% if error_message %}
         <p role="alert" style="color: #a12020;">

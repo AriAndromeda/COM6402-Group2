@@ -3,6 +3,7 @@
 from .support_request import SupportRequest
 from .cooling_centre import CoolingCentre
 from .booking import Booking
+from .duplicate_flag import DuplicateFlag
 from .staff_user import StaffUser
 from .audit_log import AuditLog
 from .security_audit_log import SecurityAuditLog
@@ -12,6 +13,7 @@ __all__ = [
     "SupportRequest",
     "CoolingCentre",
     "Booking",
+    "DuplicateFlag",
     "StaffUser",
     "AuditLog",
     "SecurityAuditLog",

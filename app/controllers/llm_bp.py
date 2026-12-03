@@ -26,11 +26,12 @@ from sqlalchemy import update
 # monolithic app.py (see test_us19's ``encryption_key`` fixture).
 import app
 
+from app.controllers.duplicates_bp import _duplicate_error, _flag_duplicates
 from app.database import db
 from app.models.audit_log import AuditLog
 from app.models.booking import Booking
 from app.models.cooling_centre import CoolingCentre
-from app.models.support_request import SupportRequest
+from app.models.support_request import SupportRequest, _lock_active_request
 from app.models.triage_draft import TriageDraft
 from app.utils.auth import require_staff
 from app.utils.security import log_security_event
@@ -182,6 +183,9 @@ def _sanitize_triage_suggestion(suggestion, request_id):
 
 def _persist_triage_draft(request_id, suggestion):
     """Store a generated suggestion as an isolated draft row."""
+    if not _lock_active_request(request_id):
+        db.session.rollback()
+        return None
     draft = TriageDraft(
         request_id=request_id,
         summary=suggestion.get("summary", ""),
@@ -203,6 +207,15 @@ def _persist_triage_draft(request_id, suggestion):
     db.session.add(draft)
     db.session.commit()
     return draft
+
+
+def _triage_request_is_writable():
+    # This predicate is evaluated by the write statement while SQLite holds
+    # the writer lock. A merge that wins the lock retires all draft writes.
+    return ~db.select(SupportRequest.id).where(
+        SupportRequest.id == TriageDraft.request_id,
+        SupportRequest.merged_into_id.is_not(None),
+    ).exists()
 
 
 def _close_triage_draft(draft, new_status, *, staff_id=None, decision_note=None):
@@ -231,6 +244,7 @@ def _close_triage_draft(draft, new_status, *, staff_id=None, decision_note=None)
         .where(
             TriageDraft.id == draft.id,
             TriageDraft.status == "pending_review",
+            _triage_request_is_writable(),
         )
         .values(**values)
     )
@@ -347,6 +361,8 @@ def triage_support_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Support request not found"}), 404
+    if record.merged_into_id is not None:
+        return _duplicate_error("Use the active canonical request")
 
     # Snapshot fields before triage so tests can prove nothing was applied.
     before = _snapshot_request(record)
@@ -387,6 +403,8 @@ def triage_support_request(request_id):
     suggestion = generate_triage_draft(draft_input)
     suggestion = _sanitize_triage_suggestion(suggestion, request_id)
     draft_row = _persist_triage_draft(request_id, suggestion)
+    if draft_row is None:
+        return _duplicate_error("Use the active canonical request")
 
     # Re-load and confirm the persisted request/bookings are unchanged.
     db.session.refresh(record)
@@ -502,6 +520,8 @@ def edit_triage_draft(draft_id):
         }), 400
 
     record = db.session.get(SupportRequest, draft.request_id)
+    if record is not None and record.merged_into_id is not None:
+        return _duplicate_error("Triage history for a merged original is read-only")
     before = _snapshot_request(record) if record is not None else None
 
     values = {}
@@ -577,6 +597,7 @@ def edit_triage_draft(draft_id):
             .where(
                 TriageDraft.id == draft.id,
                 TriageDraft.status == "pending_review",
+                _triage_request_is_writable(),
                 TriageDraft.applied.is_(False),
             )
             .values(**values)
@@ -584,6 +605,8 @@ def edit_triage_draft(draft_id):
         if result.rowcount != 1:
             db.session.rollback()
             db.session.refresh(draft)
+            if record is not None and record.merged_into_id is not None:
+                return _duplicate_error("Triage history for a merged original is read-only")
             return jsonify({
                 "error": "Only pending drafts can be edited",
                 "draft": draft.to_dict(),
@@ -633,6 +656,8 @@ def approve_triage_draft(draft_id):
         decision_note = note.strip() if isinstance(note, str) else None
 
     record = db.session.get(SupportRequest, draft.request_id)
+    if record is not None and record.merged_into_id is not None:
+        return _duplicate_error("Triage history for a merged original is read-only")
     if record is None:
         return jsonify({"error": "Support request not found"}), 404
 
@@ -669,6 +694,7 @@ def approve_triage_draft(draft_id):
             .where(
                 TriageDraft.id == draft.id,
                 TriageDraft.status == "pending_review",
+                _triage_request_is_writable(),
                 TriageDraft.incomplete.is_(False),
             )
             .values(**values)
@@ -676,6 +702,8 @@ def approve_triage_draft(draft_id):
         if result.rowcount != 1:
             db.session.rollback()
             db.session.refresh(draft)
+            if record.merged_into_id is not None:
+                return _duplicate_error("Triage history for a merged original is read-only")
             block_reason = _draft_approval_block_reason(draft)
             if block_reason is not None and draft.status == "pending_review":
                 return jsonify({
@@ -703,9 +731,12 @@ def approve_triage_draft(draft_id):
                 "applied": False,
             }), 400
 
+        category_changed = record.category != draft.category
         record.category = draft.category
         record.priority = draft.priority
         record.updated_at = now
+        if category_changed:
+            _flag_duplicates(record)
         audit = _record_triage_decision(
             g.current_staff.id, "triage_approve", draft.id
         )
@@ -769,6 +800,8 @@ def _finalise_triage_draft(draft_id, new_status):
         decision_note = note.strip() if isinstance(note, str) else None
 
     record = db.session.get(SupportRequest, draft.request_id)
+    if record is not None and record.merged_into_id is not None:
+        return _duplicate_error("Triage history for a merged original is read-only")
     before = _snapshot_request(record) if record is not None else None
     bookings_before = [
         _snapshot_booking(b)
@@ -790,6 +823,10 @@ def _finalise_triage_draft(draft_id, new_status):
             decision_note=decision_note,
         )
         if changed is None:
+            if record is not None:
+                db.session.refresh(record)
+                if record.merged_into_id is not None:
+                    return _duplicate_error("Triage history for a merged original is read-only")
             return jsonify({
                 "error": (
                     f"Draft is already '{draft.status}' and cannot become "
