@@ -10,10 +10,13 @@ from django.conf import settings
 from django.http import Http404
 from django.shortcuts import redirect, render
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth import get_user_model
+from django.contrib.auth.forms import UserCreationForm
 from django.core.exceptions import PermissionDenied
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_safe
+from django.views.decorators.http import require_http_methods, require_safe
 
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
@@ -23,6 +26,36 @@ API_BASE = os.environ.get(
     "DJANGO_FLASK_API_URL",
     getattr(settings, "FLASK_API_URL", "http://127.0.0.1:5000/api"),
 )
+
+
+@require_http_methods(["GET", "HEAD", "POST"])
+def register(request):
+    if request.user.is_authenticated:
+        return redirect("dashboard:public_home")
+
+    form = UserCreationForm(request.POST if request.method == "POST" else None)
+    if form.is_valid():
+        try:
+            with transaction.atomic():
+                form.save()
+        except IntegrityError:
+            if not get_user_model().objects.filter(
+                username=form.cleaned_data["username"]
+            ).exists():
+                raise
+            form.add_error("username", "A user with that username already exists.")
+        else:
+            return redirect("dashboard:public_login")
+
+    return render(request, "dashboard/public_account.html", {
+        "form": form,
+        "registering": True,
+    })
+
+
+@login_required(login_url="dashboard:public_login")
+def public_home(request):
+    return render(request, "dashboard/public_account.html")
 
 
 def _get_json(path):
