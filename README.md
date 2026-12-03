@@ -23,7 +23,7 @@ A staff dashboard for managing cooling-centre support requests. The application 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/api/health` | GET | Health check – returns `{"status": "ok"}` (public) |
-| `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`) |
+| `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`, free-text `q`) |
 | `/api/requests` | POST | Public create of a support request |
 | `/api/requests/<id>` | GET / PATCH / DELETE | Staff-only get/update/delete of a single request |
 | `/api/centres` | GET / POST | Staff-only list or create centres |

@@ -34,7 +34,7 @@ Requires staff Bearer authentication (`Authorization: Bearer <token>`).
 
 Purpose:
 Retrieve support requests, optionally filtered by
-category, status, priority or area.
+category, status, priority, area or free-text query.
 
 Supported query parameters:
 
@@ -44,10 +44,11 @@ Supported query parameters:
 | status | Current request status | new |
 | priority | Request priority | high |
 | area | Geographical area | Bolton |
+| q | Free-text search (description substring or exact request id) | water |
 
 Example:
 
-GET /api/requests?category=welfare&priority=high&area=Bolton
+GET /api/requests?category=welfare&priority=high&area=Bolton&q=water
 
 Successful response (200 OK):
 
@@ -235,6 +236,10 @@ Status:
 - Area filtering is case-insensitive.
 - Category, status and priority matching is
   case-sensitive.
+- Free-text ``q`` matches case-insensitively against
+  the request description (substring) or the exact
+  request id. Descriptions are decrypted before
+  matching when encryption at rest is enabled.
 - Results are ordered by request ID.
 - Searches with no matches return 200 OK and [].
 - Unrecognised query parameters are ignored.

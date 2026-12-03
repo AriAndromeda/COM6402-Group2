@@ -31,6 +31,20 @@ from app.utils.validation import (
 bp = Blueprint("requests", __name__, url_prefix="/api/requests")
 
 
+def _matches_free_text(record, needle):
+    """Case-insensitive description substring or exact id match (dashboard parity).
+
+    Description is decrypted first so search still works when US19 encryption
+    at rest is enabled (ciphertext cannot be matched with SQL LIKE).
+    """
+    if needle == str(record.id):
+        return True
+    description = app.decrypt_field(record.description)
+    if description is None:
+        return False
+    return needle in str(description).lower()
+
+
 # ---------------------------------------------------------------------------
 # READ — list all requests (staff-only; optionally filtered).
 # ---------------------------------------------------------------------------
@@ -39,7 +53,7 @@ bp = Blueprint("requests", __name__, url_prefix="/api/requests")
 def list_requests():
     query = db.select(SupportRequest)
 
-    # Example: GET /api/requests?status=new&area=Bolton
+    # Example: GET /api/requests?status=new&area=Bolton&q=water
     for field in ("category", "area", "priority", "status"):
         value = request.args.get(field)
         if value:
@@ -53,6 +67,16 @@ def list_requests():
     records = db.session.scalars(
         query.order_by(SupportRequest.id)
     ).all()
+
+    # Free-text ``q`` (Sprint 2 hardening): filter after enum/area SQL so
+    # encrypted descriptions can be decrypted before matching.
+    raw_q = request.args.get("q")
+    if isinstance(raw_q, str) and raw_q.strip():
+        needle = raw_q.strip().lower()
+        records = [
+            record for record in records if _matches_free_text(record, needle)
+        ]
+
     return jsonify([_serialize_request(record) for record in records])
 
 
