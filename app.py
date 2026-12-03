@@ -516,13 +516,12 @@ def _persist_triage_draft(request_id, suggestion):
     return draft
 
 
-def _close_triage_draft(
-    draft, new_status, *, staff_id=None, decision_note=None, commit=True
-):
+def _close_triage_draft(draft, new_status, *, staff_id=None, decision_note=None):
     """Mark a draft rejected/abandoned without touching live records.
 
     Uses a conditional UPDATE so only one concurrent close can win when two
-    staff reject/abandon the same pending draft at once.
+    staff reject/abandon the same pending draft at once. Does not commit —
+    callers must commit together with any audit row.
     """
     if draft.status == new_status and draft.applied is False:
         return draft, False
@@ -548,20 +547,21 @@ def _close_triage_draft(
     )
 
     if result.rowcount != 1:
-        db.session.rollback()
+        # Do not roll back the whole session: a prior close in this
+        # transaction (tests / batched work) must remain visible.
         db.session.refresh(draft)
         return draft, None
 
-    if commit:
-        db.session.commit()
-    else:
-        db.session.flush()
+    db.session.flush()
     db.session.refresh(draft)
     return draft, True
 
 
-def _record_triage_decision(staff_id, action, draft_id, *, commit=True):
-    """Write an audit row linking the staff decision to the draft."""
+def _record_triage_decision(staff_id, action, draft_id):
+    """Queue an audit row linking the staff decision to the draft.
+
+    Does not commit — callers must commit with the draft change.
+    """
     audit = AuditLog(
         staff_user_id=staff_id,
         action=action,
@@ -569,8 +569,6 @@ def _record_triage_decision(staff_id, action, draft_id, *, commit=True):
         resource_id=draft_id,
     )
     db.session.add(audit)
-    if commit:
-        db.session.commit()
     return audit
 
 
@@ -1332,11 +1330,6 @@ def edit_triage_draft(draft_id):
     draft = db.session.get(TriageDraft, draft_id)
     if draft is None:
         return jsonify({"error": "Triage draft not found"}), 404
-    if draft.status != "pending_review" or draft.applied:
-        return jsonify({
-            "error": "Only pending drafts can be edited",
-            "draft": draft.to_dict(),
-        }), 409
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -1364,41 +1357,42 @@ def edit_triage_draft(draft_id):
     record = db.session.get(SupportRequest, draft.request_id)
     before = _snapshot_request(record) if record is not None else None
 
+    values = {}
     if "summary" in data:
         summary = data.get("summary")
         if not isinstance(summary, str) or not summary.strip():
             return jsonify({"error": "summary must be a non-empty string"}), 400
-        draft.summary = summary.strip()
+        values["summary"] = summary.strip()
     if "rationale" in data:
         rationale = data.get("rationale")
         if not isinstance(rationale, str) or not rationale.strip():
             return jsonify({"error": "rationale must be a non-empty string"}), 400
-        draft.rationale = rationale.strip()
+        values["rationale"] = rationale.strip()
     if "support_option" in data:
         support_option = data.get("support_option")
         if not isinstance(support_option, str) or not support_option.strip():
             return jsonify({
                 "error": "support_option must be a non-empty string"
             }), 400
-        draft.support_option = support_option.strip()
+        values["support_option"] = support_option.strip()
     if "category" in data:
         category, err = _validate_enum(
             data.get("category"), "category", ALLOWED_CATEGORIES
         )
         if err:
             return jsonify({"error": err}), 400
-        draft.category = category
+        values["category"] = category
     if "priority" in data:
         priority, err = _validate_enum(
             data.get("priority"), "priority", ALLOWED_PRIORITIES
         )
         if err:
             return jsonify({"error": err}), 400
-        draft.priority = priority
+        values["priority"] = priority
     if "incomplete" in data:
         if not isinstance(data.get("incomplete"), bool):
             return jsonify({"error": "incomplete must be a boolean"}), 400
-        draft.incomplete = data["incomplete"]
+        values["incomplete"] = data["incomplete"]
     if "missing_fields" in data:
         missing = data.get("missing_fields")
         if missing is None:
@@ -1409,19 +1403,39 @@ def edit_triage_draft(draft_id):
             return jsonify({
                 "error": "missing_fields must be a list of strings"
             }), 400
-        draft.missing_fields_json = json.dumps(missing)
+        values["missing_fields_json"] = json.dumps(missing)
     if "decision_note" in data:
         note = data.get("decision_note")
         if note is not None and not isinstance(note, str):
             return jsonify({"error": "decision_note must be a string"}), 400
-        draft.decision_note = note.strip() if isinstance(note, str) else None
+        values["decision_note"] = (
+            note.strip() if isinstance(note, str) else None
+        )
 
-    draft.last_edited_by_staff_id = g.current_staff.id
-    draft.updated_at = datetime.now(timezone.utc)
-    db.session.commit()
-    _record_triage_decision(
-        g.current_staff.id, "triage_edit", draft.id
+    values["last_edited_by_staff_id"] = g.current_staff.id
+    values["updated_at"] = datetime.now(timezone.utc)
+
+    # Claim the pending draft atomically so edit cannot race approve/reject.
+    result = db.session.execute(
+        update(TriageDraft)
+        .where(
+            TriageDraft.id == draft.id,
+            TriageDraft.status == "pending_review",
+            TriageDraft.applied.is_(False),
+        )
+        .values(**values)
     )
+    if result.rowcount != 1:
+        db.session.rollback()
+        db.session.refresh(draft)
+        return jsonify({
+            "error": "Only pending drafts can be edited",
+            "draft": draft.to_dict(),
+        }), 409
+
+    db.session.refresh(draft)
+    _record_triage_decision(g.current_staff.id, "triage_edit", draft.id)
+    db.session.commit()
 
     if record is not None:
         db.session.refresh(record)
@@ -1511,7 +1525,7 @@ def approve_triage_draft(draft_id):
     record.priority = draft.priority
     record.updated_at = now
     audit = _record_triage_decision(
-        g.current_staff.id, "triage_approve", draft.id, commit=False
+        g.current_staff.id, "triage_approve", draft.id
     )
     db.session.commit()
 
@@ -1585,7 +1599,6 @@ def _finalise_triage_draft(draft_id, new_status):
         new_status,
         staff_id=g.current_staff.id,
         decision_note=decision_note,
-        commit=False,
     )
     if changed is None:
         return jsonify({
@@ -1603,7 +1616,6 @@ def _finalise_triage_draft(draft_id, new_status):
             g.current_staff.id,
             f"triage_{new_status}",
             draft.id,
-            commit=False,
         )
     db.session.commit()
     db.session.refresh(draft)

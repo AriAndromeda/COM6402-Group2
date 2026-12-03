@@ -552,6 +552,133 @@ def test_approve_persists_draft_and_audit_together(client, staff_headers):
     assert len(audits) == 1
 
 
+def test_edit_persists_draft_and_audit_together(client, staff_headers):
+    """Edit must leave draft + audit durable after one successful response."""
+    row = _create_request(category="cooling", priority="low")
+    draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+
+    resp = client.patch(
+        f"/api/triage-drafts/{draft_id}",
+        headers=staff_headers,
+        json={
+            "priority": "high",
+            "decision_note": "Edit transaction check",
+        },
+    )
+    assert resp.status_code == 200
+
+    draft = db.session.get(TriageDraft, draft_id)
+    audits = db.session.scalars(
+        db.select(AuditLog).where(
+            AuditLog.resource_type == "triage_draft",
+            AuditLog.resource_id == draft_id,
+            AuditLog.action == "triage_edit",
+        )
+    ).all()
+    assert draft.status == "pending_review"
+    assert draft.priority == "high"
+    assert draft.decision_note == "Edit transaction check"
+    assert draft.last_edited_by_staff_id is not None
+    assert len(audits) == 1
+
+
+def test_concurrent_edit_and_approve_keeps_pending_claim(us08c_file_db):
+    """Edit cannot overwrite a draft once approve has claimed it.
+
+    Edit keeps ``pending_review``, so edit-then-approve may yield two 200s.
+    Approve-then-edit must yield edit 409. Either way the draft must not be
+    editable after it is approved.
+    """
+    client, token = us08c_file_db
+    headers = {"Authorization": f"Bearer {token}"}
+
+    request_resp = client.post(
+        "/api/requests",
+        json={
+            "description": "Concurrent draft edit vs approve case",
+            "category": "cooling",
+            "area": "Bolton",
+        },
+    )
+    assert request_resp.status_code == 201
+    request_id = request_resp.get_json()["id"]
+
+    triage = client.post(
+        f"/api/requests/{request_id}/triage",
+        headers=headers,
+    )
+    assert triage.status_code == 200
+    draft_id = triage.get_json()["draft_id"]
+
+    barrier = Barrier(2, timeout=10)
+
+    def synchronise_draft_load(target, context):
+        if target.id == draft_id:
+            barrier.wait()
+
+    event.listen(TriageDraft, "load", synchronise_draft_load)
+
+    def edit_draft():
+        with app.test_client() as thread_client:
+            return thread_client.patch(
+                f"/api/triage-drafts/{draft_id}",
+                headers=headers,
+                json={"priority": "critical", "decision_note": "edit race"},
+            ).status_code
+
+    def approve_draft():
+        with app.test_client() as thread_client:
+            return thread_client.post(
+                f"/api/triage-drafts/{draft_id}/approve",
+                headers=headers,
+                json={"decision_note": "approve race"},
+            ).status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            edit_future = executor.submit(edit_draft)
+            approve_future = executor.submit(approve_draft)
+            edit_status = edit_future.result()
+            approve_status = approve_future.result()
+    finally:
+        event.remove(TriageDraft, "load", synchronise_draft_load)
+
+    results = sorted([edit_status, approve_status])
+    assert results in ([200, 200], [200, 409])
+    assert approve_status == 200
+    assert edit_status in (200, 409)
+
+    with app.app_context():
+        draft = db.session.get(TriageDraft, draft_id)
+        assert draft is not None
+        assert draft.status == "approved"
+        assert draft.applied is True
+        approve_audits = db.session.scalars(
+            db.select(AuditLog).where(
+                AuditLog.resource_type == "triage_draft",
+                AuditLog.resource_id == draft_id,
+                AuditLog.action == "triage_approve",
+            )
+        ).all()
+        assert len(approve_audits) == 1
+        edit_audits = db.session.scalars(
+            db.select(AuditLog).where(
+                AuditLog.resource_type == "triage_draft",
+                AuditLog.resource_id == draft_id,
+                AuditLog.action == "triage_edit",
+            )
+        ).all()
+        assert len(edit_audits) == (1 if edit_status == 200 else 0)
+
+    # Approved drafts stay locked against further edits.
+    follow_up = client.patch(
+        f"/api/triage-drafts/{draft_id}",
+        headers=headers,
+        json={"priority": "low"},
+    )
+    assert follow_up.status_code == 409
+
+
 def test_ensure_triage_draft_us08c_columns_upgrades_legacy_table(tmp_path):
     """Existing US08b triage_draft tables gain US08c columns without recreate."""
     database_path = tmp_path / "legacy_us08b.db"
