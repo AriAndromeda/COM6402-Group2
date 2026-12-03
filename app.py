@@ -39,6 +39,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.types import String, TypeDecorator
 
 from llm_adapter import get_adapter
+from medical_advice_filter import (
+    assess_medical_advice_request,
+    blocked_response_body,
+    redact_medical_advice_text,
+    scan_medical_advice_output,
+)
 from triage import generate_triage_draft
 
 # US19: Security configuration and logging setup.
@@ -1145,7 +1151,37 @@ def llm_generate():
             )
         }), 400
 
+    # US20: block diagnosis / prescription / treatment prompts before AI runs.
+    decision = assess_medical_advice_request(cleaned)
+    if decision.blocked:
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            decision.to_log_details(source="llm_generate_input"),
+        )
+        return jsonify(
+            blocked_response_body(decision, source="llm_generate")
+        ), 422
+
     result = get_adapter().generate(cleaned)
+    output_decision = scan_medical_advice_output(result.get("text", ""))
+    if output_decision.blocked:
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            output_decision.to_log_details(source="llm_generate_output"),
+        )
+        blocked = blocked_response_body(
+            output_decision, source="llm_generate"
+        )
+        result = {
+            **result,
+            "text": redact_medical_advice_text(result.get("text", "")),
+            "blocked": True,
+            "filter": "medical_advice",
+            "request_type": output_decision.request_type,
+            "reason": output_decision.reason,
+            "disclaimer": blocked["disclaimer"],
+            "redirects": blocked["redirects"],
+        }
     return jsonify(result)
 
 
@@ -1178,7 +1214,45 @@ def triage_support_request(request_id):
         "priority": record.priority,
         "status": record.status,
     }
+    # US20: block triage AI when the case text seeks clinical advice.
+    triage_decision = assess_medical_advice_request(draft_input["description"])
+    if triage_decision.blocked:
+        log_security_event(
+            "MEDICAL_ADVICE_BLOCKED",
+            triage_decision.to_log_details(source="triage_input")
+            + f"; request_id={request_id}",
+        )
+        body = blocked_response_body(triage_decision, source="triage")
+        body.update({
+            "request_id": record.id,
+            "draft": False,
+            "applied": False,
+            "status": "blocked",
+        })
+        return jsonify(body), 422
+
     suggestion = generate_triage_draft(draft_input)
+    for field in ("summary", "rationale", "support_option"):
+        field_decision = scan_medical_advice_output(suggestion.get(field, ""))
+        if field_decision.blocked:
+            log_security_event(
+                "MEDICAL_ADVICE_BLOCKED",
+                field_decision.to_log_details(source=f"triage_output_{field}")
+                + f"; request_id={request_id}",
+            )
+            suggestion[field] = redact_medical_advice_text(
+                suggestion.get(field, "")
+            )
+            suggestion["incomplete"] = True
+            missing = suggestion.get("missing_fields") or []
+            if isinstance(missing, list) and "clinical_review" not in missing:
+                suggestion["missing_fields"] = [*missing, "clinical_review"]
+            suggestion["support_option"] = (
+                "Flag for clinical/medical pathway review "
+                "(staff decision required) — AI clinical content was blocked"
+            )
+            break
+
     draft_row = _persist_triage_draft(request_id, suggestion)
 
     # Re-load and confirm the persisted request/bookings are unchanged.

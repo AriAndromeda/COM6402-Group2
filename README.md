@@ -39,7 +39,9 @@ A staff dashboard for managing cooling-centre support requests. The application 
 
 **LLM adapter (US13):** defaults to safe **mock** mode. Optional live provider via `HEATSHIELD_LLM_*` env vars (requires `HEATSHIELD_LLM_ALLOW_EXTERNAL=true`). `/api/llm/generate` needs staff Bearer auth. Prompts max 2000 chars; fictional case text only. Rate limits / errors fall back to clearly labelled mock output. See `API_DOCUMENTATION.md`.
 
-**AI triage (US08a/US08b):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Generating, rejecting or abandoning drafts never updates the stored request or bookings. Incomplete cases are flagged instead of inventing details. Staff accept/apply is out of scope until US08c.
+**Medical advice filter (US20):** diagnosis, prescription/dosage and personalised treatment requests are blocked before AI runs (`422` with disclaimer + NHS 111 / 999 redirects). General heat-health guidance remains allowed. AI output is scanned and redacted if clinical instructions appear. Blocks are written to `SecurityAuditLog` as `MEDICAL_ADVICE_BLOCKED`.
+
+**AI triage (US08a/US08b):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Generating, rejecting or abandoning drafts never updates the stored request or bookings. Incomplete cases are flagged instead of inventing details. Staff accept/apply is out of scope until US08c. US20 also blocks triage when the request description seeks clinical advice.
 
 **Models:**
 
