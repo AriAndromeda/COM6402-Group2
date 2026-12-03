@@ -457,6 +457,47 @@ class TestApproveAndReject:
         db.session.refresh(row)
         assert row.priority == "medium"
 
+    def test_cannot_approve_by_resubmitting_unchanged_ai_assessment(
+        self, client, staff_headers
+    ):
+        """Echoing the AI assessment text must not unlock incomplete-guard approve."""
+        row = _create_request(description="Help")
+        triage = _triage(client, staff_headers, row.id)
+        draft_id = triage["draft_id"]
+        suggestion = triage["suggestion"]
+        assert suggestion["incomplete"] is True
+        assert triage["generation_path"] == "incomplete_guard"
+
+        echoed = client.patch(
+            f"/api/triage-drafts/{draft_id}",
+            headers=staff_headers,
+            json={
+                "summary": suggestion["summary"],
+                "category": suggestion["category"],
+                "priority": suggestion["priority"],
+                "rationale": suggestion["rationale"],
+                "support_option": suggestion["support_option"],
+                "incomplete": False,
+                "missing_fields": [],
+            },
+        )
+        assert echoed.status_code == 200
+        draft_body = echoed.get_json()["draft"]
+        assert draft_body["incomplete"] is False
+        assert draft_body["missing_fields"] == []
+        assert draft_body["staff_assessment_edited"] is False
+
+        resp = client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert body["applied"] is False
+        assert "staff assessment" in body["error"].lower()
+        db.session.refresh(row)
+        assert row.priority == "medium"
+
     def test_triage_passes_plaintext_area_when_encryption_enabled(
         self, client, staff_headers, monkeypatch
     ):

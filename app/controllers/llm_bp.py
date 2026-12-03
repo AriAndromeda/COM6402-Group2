@@ -470,7 +470,13 @@ def edit_triage_draft(draft_id):
 
     values["last_edited_by_staff_id"] = g.current_staff.id
     values["updated_at"] = datetime.now(timezone.utc)
-    if any(field in values for field in _ASSESSMENT_EDIT_FIELDS):
+    # Only a real content change counts as a staff assessment. Resubmitting
+    # the AI's own summary/rationale/etc. must not unlock incomplete-guard
+    # approval (US21).
+    if any(
+        field in values and values[field] != getattr(draft, field)
+        for field in _ASSESSMENT_EDIT_FIELDS
+    ):
         values["staff_assessment_edited"] = True
 
     try:
