@@ -1,9 +1,12 @@
 """US20 – Medical advice filter around AI generate and triage."""
 
+from unittest.mock import MagicMock
+
 from app import SecurityAuditLog, db
 from medical_advice_filter import (
     DISCLAIMER,
     assess_medical_advice_request,
+    redact_medical_advice_text,
     scan_medical_advice_output,
 )
 
@@ -48,6 +51,12 @@ class TestMedicalAdviceDetection:
             assert decision.blocked is False, text
             assert decision.request_type is None
 
+    def test_empty_and_neutral_inputs_are_not_blocked(self):
+        for value in ("", "   ", None, 42, "Resident asked for a welfare check"):
+            decision = assess_medical_advice_request(value)
+            assert decision.blocked is False
+            assert decision.request_type is None
+
     def test_output_scan_flags_clinical_instructions(self):
         flagged = scan_medical_advice_output(
             "You should take 500 mg antibiotics twice daily."
@@ -58,22 +67,17 @@ class TestMedicalAdviceDetection:
             "Stay hydrated and visit a cooling centre if needed."
         )
         assert clean.blocked is False
+        for value in ("", "   ", None, 7):
+            assert scan_medical_advice_output(value).blocked is False
+        assert redact_medical_advice_text("clinical text") == DISCLAIMER
 
 
 class TestLlmGenerateFilter:
     def test_blocks_medical_prompt_before_ai(
         self, client, staff_headers, monkeypatch
     ):
-        called = {"generate": False}
-
-        def fail_if_called(prompt):
-            called["generate"] = True
-            raise AssertionError("AI generate must not run for blocked prompts")
-
-        monkeypatch.setattr(
-            "app.get_adapter",
-            lambda: type("A", (), {"generate": staticmethod(fail_if_called)})(),
-        )
+        adapter = MagicMock()
+        monkeypatch.setattr("app.get_adapter", lambda: adapter)
 
         resp = client.post(
             "/api/llm/generate",
@@ -88,7 +92,7 @@ class TestLlmGenerateFilter:
         assert body["disclaimer"] == DISCLAIMER
         assert body["request_type"] in ("diagnosis", "prescription")
         assert any(item["name"] == "NHS 111" for item in body["redirects"])
-        assert called["generate"] is False
+        adapter.generate.assert_not_called()
 
         logs = db.session.scalars(
             db.select(SecurityAuditLog).where(
@@ -153,10 +157,8 @@ class TestTriageFilter:
             category="medical",
         )
 
-        def fail_if_called(_data):
-            raise AssertionError("triage generation must not run when blocked")
-
-        monkeypatch.setattr("app.generate_triage_draft", fail_if_called)
+        mock_generate = MagicMock()
+        monkeypatch.setattr("app.generate_triage_draft", mock_generate)
 
         resp = client.post(
             f"/api/requests/{request_id}/triage",
@@ -169,6 +171,7 @@ class TestTriageFilter:
         assert body["disclaimer"] == DISCLAIMER
         assert body["redirects"]
         assert "draft_id" not in body
+        mock_generate.assert_not_called()
 
         logs = db.session.scalars(
             db.select(SecurityAuditLog).where(
@@ -195,3 +198,54 @@ class TestTriageFilter:
         body = resp.get_json()
         assert body.get("blocked") is not True
         assert body["draft_id"] is not None
+
+    def test_redacts_clinical_content_in_triage_draft(
+        self, client, staff_headers, monkeypatch
+    ):
+        request_id = _create_request(
+            client,
+            description=(
+                "Elderly resident needs cooling centre support in the heatwave"
+            ),
+            category="cooling",
+        )
+
+        def unsafe_draft(_data):
+            return {
+                "summary": (
+                    "You should take 500 mg antibiotics; recommended dosage "
+                    "for heat illness."
+                ),
+                "category": "cooling",
+                "priority": "medium",
+                "rationale": "Model invented a prescription.",
+                "support_option": "cooling_centre",
+                "incomplete": False,
+                "missing_fields": [],
+                "provider": "mock",
+                "mode": "mock",
+                "model": "mock",
+                "simulated": True,
+                "is_live": False,
+            }
+
+        monkeypatch.setattr("app.generate_triage_draft", unsafe_draft)
+
+        resp = client.post(
+            f"/api/requests/{request_id}/triage",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        suggestion = body["suggestion"]
+        assert suggestion["summary"] == DISCLAIMER
+        assert suggestion["incomplete"] is True
+        assert "clinical_review" in suggestion["missing_fields"]
+        assert "clinical/medical pathway" in suggestion["support_option"]
+
+        logs = db.session.scalars(
+            db.select(SecurityAuditLog).where(
+                SecurityAuditLog.event_type == "MEDICAL_ADVICE_BLOCKED"
+            )
+        ).all()
+        assert any("triage_output_summary" in row.details for row in logs)
