@@ -18,6 +18,7 @@ from app import (
     app,
     db,
     ensure_triage_draft_us08c_columns,
+    init_db,
 )
 
 
@@ -516,12 +517,13 @@ def test_concurrent_approve_and_reject_only_one_wins(us08c_file_db):
             )
         ).all()
         assert len(audits) == 1
-        if draft.status == "approved":
-            assert draft.applied is True
-            assert audits[0].action == "triage_approve"
-        else:
-            assert draft.applied is False
-            assert audits[0].action == "triage_rejected"
+        expected_action = (
+            "triage_approve"
+            if draft.status == "approved"
+            else "triage_rejected"
+        )
+        assert draft.applied is (draft.status == "approved")
+        assert audits[0].action == expected_action
 
 
 def test_approve_persists_draft_and_audit_together(client, staff_headers):
@@ -607,6 +609,78 @@ def test_ensure_triage_draft_us08c_columns_upgrades_legacy_table(tmp_path):
 
         ensure_triage_draft_us08c_columns()
         ensure_triage_draft_us08c_columns()  # idempotent
+
+        after = {
+            row[1]
+            for row in db.session.execute(text("PRAGMA table_info(triage_draft)")).all()
+        }
+        assert {
+            "last_edited_by_staff_id",
+            "decided_by_staff_id",
+            "decided_at",
+            "decision_note",
+        }.issubset(after)
+
+        db.session.remove()
+        db.drop_all()
+
+
+def test_init_db_upgrades_legacy_triage_draft_columns(tmp_path):
+    """init_db() must ALTER existing US08b triage_draft tables in place."""
+    database_path = tmp_path / "legacy_us08b_init_db.db"
+    app.config.update(
+        TESTING=True,
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{database_path.as_posix()}",
+    )
+    engines = db._app_engines.setdefault(app, {})
+    for engine in list(engines.values()):
+        engine.dispose()
+    engines.clear()
+    engines[None] = db._make_engine(
+        None,
+        {
+            "url": app.config["SQLALCHEMY_DATABASE_URI"],
+            "connect_args": {"timeout": 10},
+        },
+        app,
+    )
+
+    with app.app_context():
+        db.session.execute(text(
+            """
+            CREATE TABLE triage_draft (
+                id INTEGER PRIMARY KEY,
+                request_id INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                category VARCHAR(50) NOT NULL,
+                priority VARCHAR(20) NOT NULL,
+                rationale TEXT NOT NULL,
+                support_option TEXT NOT NULL,
+                incomplete BOOLEAN NOT NULL DEFAULT 0,
+                missing_fields_json TEXT NOT NULL DEFAULT '[]',
+                status VARCHAR(20) NOT NULL DEFAULT 'pending_review',
+                applied BOOLEAN NOT NULL DEFAULT 0,
+                provider VARCHAR(40),
+                mode VARCHAR(20),
+                model VARCHAR(80),
+                simulated BOOLEAN NOT NULL DEFAULT 1,
+                is_live BOOLEAN NOT NULL DEFAULT 0,
+                generation_path VARCHAR(60),
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        ))
+        db.session.commit()
+
+        before = {
+            row[1]
+            for row in db.session.execute(text("PRAGMA table_info(triage_draft)")).all()
+        }
+        assert "decided_by_staff_id" not in before
+
+        init_db()
+        init_db()  # repeatable
 
         after = {
             row[1]
