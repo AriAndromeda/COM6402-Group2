@@ -131,8 +131,11 @@ from app.utils import (              # noqa: E402
     sanitize_input,
     validate_enum,
 )
-# US08b helper re-exported at package level (tests import it from ``app``).
-from app.controllers.llm_bp import _close_triage_draft  # noqa: E402
+# US08b/US08c helpers re-exported at package level (tests import from ``app``).
+from app.controllers.llm_bp import (  # noqa: E402
+    _close_triage_draft,
+    ensure_triage_draft_us08c_columns,
+)
 
 # Build the default application so ``python app.py`` and tests work without
 # explicitly calling create_app().

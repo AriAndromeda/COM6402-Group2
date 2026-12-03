@@ -1,4 +1,4 @@
-"""LLM adapter and AI triage controller (US13 / US08a / US08b / US20).
+"""LLM adapter and AI triage controller (US13 / US08a–c / US20).
 
 US13 – configurable LLM integration (Sprint 1 attempt): mock provider by
 default; live OpenAI-compatible calls are opt-in via HEATSHIELD_LLM_* env
@@ -9,13 +9,16 @@ isolated ``triage_draft`` rows for staff review. They never auto-apply to
 the stored support request or any bookings, and concurrent reject/abandon
 attempts are settled by a conditional UPDATE so exactly one close wins.
 
+US08c – staff may edit pending drafts, then approve (apply category/priority
+to the live request) or reject/abandon. Decisions are audit-logged.
+
 US20 – medical-advice filter on generate/triage inputs and AI outputs.
 """
 
 import json
 from datetime import datetime, timezone
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 from sqlalchemy import update
 
 # Resolve decrypt_field through the ``app`` package at call time so tests can
@@ -24,12 +27,18 @@ from sqlalchemy import update
 import app
 
 from app.database import db
+from app.models.audit_log import AuditLog
 from app.models.booking import Booking
 from app.models.cooling_centre import CoolingCentre
 from app.models.support_request import SupportRequest
 from app.models.triage_draft import TriageDraft
 from app.utils.auth import require_staff
 from app.utils.security import log_security_event
+from app.utils.validation import (
+    ALLOWED_CATEGORIES,
+    ALLOWED_PRIORITIES,
+    validate_enum,
+)
 
 from llm_adapter import MAX_PROMPT_LENGTH, get_adapter
 from medical_advice_filter import (
@@ -112,7 +121,7 @@ def llm_generate():
 
 
 # ---------------------------------------------------------------------------
-# US08a/US08b – AI triage drafts (isolated, staff review only).
+# US08a/US08b/US08c – AI triage drafts (isolated until staff decide).
 # ---------------------------------------------------------------------------
 def _snapshot_request(record):
     return {
@@ -196,37 +205,135 @@ def _persist_triage_draft(request_id, suggestion):
     return draft
 
 
-def _close_triage_draft(draft, new_status):
+def _close_triage_draft(draft, new_status, *, staff_id=None, decision_note=None):
     """Mark a draft rejected/abandoned without touching live records.
 
     Uses a conditional UPDATE so only one concurrent close can win when two
-    staff reject/abandon the same pending draft at once (US08b review).
+    staff reject/abandon the same pending draft at once. Does not commit —
+    callers must commit together with any audit row.
     """
     if draft.status == new_status and draft.applied is False:
         return draft, False
 
     now = datetime.now(timezone.utc)
+    values = {
+        "status": new_status,
+        "applied": False,
+        "updated_at": now,
+        "decided_by_staff_id": staff_id,
+        "decided_at": now,
+    }
+    if decision_note is not None:
+        values["decision_note"] = decision_note
+
     result = db.session.execute(
         update(TriageDraft)
         .where(
             TriageDraft.id == draft.id,
             TriageDraft.status == "pending_review",
         )
-        .values(
-            status=new_status,
-            applied=False,
-            updated_at=now,
-        )
+        .values(**values)
     )
 
     if result.rowcount != 1:
-        db.session.rollback()
+        # Do not roll back the whole session: a prior close in this
+        # transaction (tests / batched work) must remain visible.
         db.session.refresh(draft)
         return draft, None
 
-    db.session.commit()
+    db.session.flush()
     db.session.refresh(draft)
     return draft, True
+
+
+def _record_triage_decision(staff_id, action, draft_id):
+    """Queue an audit row linking the staff decision to the draft.
+
+    Does not commit — callers must commit with the draft change.
+    """
+    audit = AuditLog(
+        staff_user_id=staff_id,
+        action=action,
+        resource_type="triage_draft",
+        resource_id=draft_id,
+    )
+    db.session.add(audit)
+    return audit
+
+
+def ensure_triage_draft_us08c_columns():
+    """Add US08c decision columns when upgrading an existing triage_draft table.
+
+    Safe to call repeatedly. New databases already get these columns from
+    ``db.create_all()`` via the TriageDraft model.
+    """
+    column_defs = (
+        "ADD COLUMN last_edited_by_staff_id INTEGER",
+        "ADD COLUMN staff_assessment_edited BOOLEAN DEFAULT 0 NOT NULL",
+        "ADD COLUMN decided_by_staff_id INTEGER",
+        "ADD COLUMN decided_at DATETIME",
+        "ADD COLUMN decision_note TEXT",
+    )
+    for column_def in column_defs:
+        try:
+            db.session.execute(
+                db.text(f"ALTER TABLE triage_draft {column_def}")
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+
+
+def _optional_json_object():
+    """Parse an optional JSON object body for decision endpoints.
+
+    Returns ``(data, error_response)`` where ``error_response`` is a Flask
+    ``(response, status)`` tuple when the client sent a body that is not a
+    JSON object. An omitted/empty body yields ``(None, None)``.
+    """
+    raw = request.get_data(cache=True, as_text=True)
+    if raw is None or not str(raw).strip():
+        return None, None
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "Send a JSON object"}), 400)
+    return data, None
+
+
+# Fields that count as a substantive staff assessment (US08c / US21).
+_ASSESSMENT_EDIT_FIELDS = (
+    "summary",
+    "category",
+    "priority",
+    "rationale",
+    "support_option",
+)
+
+
+def _draft_approval_block_reason(draft):
+    """Return an error string if *draft* is not ready for staff approval."""
+    if bool(draft.incomplete) or bool(draft.missing_fields):
+        return (
+            "Incomplete drafts cannot be approved; edit or reject them"
+        )
+    for field in _ASSESSMENT_EDIT_FIELDS:
+        value = getattr(draft, field, None)
+        if not isinstance(value, str) or not value.strip():
+            return (
+                "Incomplete drafts cannot be approved; edit or reject them"
+            )
+    # Incomplete-guard drafts keep placeholder assessment text until staff
+    # rewrite it. Clearing only ``incomplete`` / ``missing_fields`` must not
+    # unlock approval for US21.
+    if (
+        draft.generation_path == "incomplete_guard"
+        and not bool(draft.staff_assessment_edited)
+    ):
+        return (
+            "Incomplete drafts need a staff assessment before approval; "
+            "edit summary, rationale, or support option, or reject them"
+        )
+    return None
 
 
 @bp.post("/api/requests/<int:request_id>/triage")
@@ -250,10 +357,13 @@ def triage_support_request(request_id):
         ).all()
     ]
 
+    # Description is encrypted at rest (US19); area stays plaintext so list
+    # filters and dashboards can match on it. Decrypting plaintext area under
+    # a live key fails Fernet and used to feed triage the "[encrypted]" sentinel.
     draft_input = {
         "description": app.decrypt_field(record.description),
         "category": record.category,
-        "area": app.decrypt_field(record.area),
+        "area": record.area,
         "priority": record.priority,
         "status": record.status,
     }
@@ -360,6 +470,274 @@ def get_triage_draft(draft_id):
     return jsonify(draft.to_dict())
 
 
+@bp.patch("/api/triage-drafts/<int:draft_id>")
+@require_staff("staff", "supervisor")
+def edit_triage_draft(draft_id):
+    """Staff review/edit of a pending triage draft (US08c). Does not apply."""
+    draft = db.session.get(TriageDraft, draft_id)
+    if draft is None:
+        return jsonify({"error": "Triage draft not found"}), 404
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Send a JSON object"}), 400
+
+    editable = (
+        "summary",
+        "category",
+        "priority",
+        "rationale",
+        "support_option",
+        "incomplete",
+        "missing_fields",
+        "decision_note",
+    )
+    if not any(key in data for key in editable):
+        return jsonify({
+            "error": (
+                "Provide at least one of: summary, category, priority, "
+                "rationale, support_option, incomplete, missing_fields, "
+                "decision_note"
+            )
+        }), 400
+
+    record = db.session.get(SupportRequest, draft.request_id)
+    before = _snapshot_request(record) if record is not None else None
+
+    values = {}
+    if "summary" in data:
+        summary = data.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            return jsonify({"error": "summary must be a non-empty string"}), 400
+        values["summary"] = summary.strip()
+    if "rationale" in data:
+        rationale = data.get("rationale")
+        if not isinstance(rationale, str) or not rationale.strip():
+            return jsonify({"error": "rationale must be a non-empty string"}), 400
+        values["rationale"] = rationale.strip()
+    if "support_option" in data:
+        support_option = data.get("support_option")
+        if not isinstance(support_option, str) or not support_option.strip():
+            return jsonify({
+                "error": "support_option must be a non-empty string"
+            }), 400
+        values["support_option"] = support_option.strip()
+    if "category" in data:
+        category, err = validate_enum(
+            data.get("category"), "category", ALLOWED_CATEGORIES
+        )
+        if err:
+            return jsonify({"error": err}), 400
+        values["category"] = category
+    if "priority" in data:
+        priority, err = validate_enum(
+            data.get("priority"), "priority", ALLOWED_PRIORITIES
+        )
+        if err:
+            return jsonify({"error": err}), 400
+        values["priority"] = priority
+    if "incomplete" in data:
+        if not isinstance(data.get("incomplete"), bool):
+            return jsonify({"error": "incomplete must be a boolean"}), 400
+        values["incomplete"] = data["incomplete"]
+    if "missing_fields" in data:
+        missing = data.get("missing_fields")
+        if missing is None:
+            missing = []
+        if not isinstance(missing, list) or any(
+            not isinstance(item, str) for item in missing
+        ):
+            return jsonify({
+                "error": "missing_fields must be a list of strings"
+            }), 400
+        values["missing_fields_json"] = json.dumps(missing)
+    if "decision_note" in data:
+        note = data.get("decision_note")
+        if note is not None and not isinstance(note, str):
+            return jsonify({"error": "decision_note must be a string"}), 400
+        values["decision_note"] = (
+            note.strip() if isinstance(note, str) else None
+        )
+
+    values["last_edited_by_staff_id"] = g.current_staff.id
+    values["updated_at"] = datetime.now(timezone.utc)
+    # Only a real content change counts as a staff assessment. Resubmitting
+    # the AI's own summary/rationale/etc. must not unlock incomplete-guard
+    # approval (US21).
+    if any(
+        field in values and values[field] != getattr(draft, field)
+        for field in _ASSESSMENT_EDIT_FIELDS
+    ):
+        values["staff_assessment_edited"] = True
+
+    try:
+        # Claim the pending draft atomically so edit cannot race approve/reject.
+        result = db.session.execute(
+            update(TriageDraft)
+            .where(
+                TriageDraft.id == draft.id,
+                TriageDraft.status == "pending_review",
+                TriageDraft.applied.is_(False),
+            )
+            .values(**values)
+        )
+        if result.rowcount != 1:
+            db.session.rollback()
+            db.session.refresh(draft)
+            return jsonify({
+                "error": "Only pending drafts can be edited",
+                "draft": draft.to_dict(),
+            }), 409
+
+        db.session.refresh(draft)
+        _record_triage_decision(g.current_staff.id, "triage_edit", draft.id)
+        db.session.commit()
+    except Exception:
+        # Roll back before any error-handler logging can commit draft changes.
+        db.session.rollback()
+        raise
+
+    if record is not None:
+        db.session.refresh(record)
+    after = _snapshot_request(record) if record is not None else None
+    return jsonify({
+        "draft_id": draft.id,
+        "request_id": draft.request_id,
+        "applied": False,
+        "request_unchanged": before == after,
+        "draft": draft.to_dict(),
+        "review_note": (
+            "Draft updated for staff review. Confirmed request was not "
+            "changed until approve."
+        ),
+    })
+
+
+@bp.post("/api/triage-drafts/<int:draft_id>/approve")
+@require_staff("staff", "supervisor")
+def approve_triage_draft(draft_id):
+    """Approve a draft and apply category/priority to the live request."""
+    draft = db.session.get(TriageDraft, draft_id)
+    if draft is None:
+        return jsonify({"error": "Triage draft not found"}), 404
+
+    data, json_error = _optional_json_object()
+    if json_error is not None:
+        return json_error
+
+    decision_note = None
+    if isinstance(data, dict) and "decision_note" in data:
+        note = data.get("decision_note")
+        if note is not None and not isinstance(note, str):
+            return jsonify({"error": "decision_note must be a string"}), 400
+        decision_note = note.strip() if isinstance(note, str) else None
+
+    record = db.session.get(SupportRequest, draft.request_id)
+    if record is None:
+        return jsonify({"error": "Support request not found"}), 404
+
+    block_reason = _draft_approval_block_reason(draft)
+    if block_reason is not None:
+        return jsonify({
+            "error": block_reason,
+            "draft": draft.to_dict(),
+            "applied": False,
+        }), 400
+
+    bookings_before = [
+        _snapshot_booking(b)
+        for b in db.session.scalars(
+            db.select(Booking).where(Booking.request_id == draft.request_id)
+        ).all()
+    ]
+
+    now = datetime.now(timezone.utc)
+    values = {
+        "status": "approved",
+        "applied": True,
+        "decided_by_staff_id": g.current_staff.id,
+        "decided_at": now,
+        "updated_at": now,
+    }
+    if decision_note is not None:
+        values["decision_note"] = decision_note
+
+    try:
+        # Claim the pending complete draft atomically, then apply + audit together.
+        result = db.session.execute(
+            update(TriageDraft)
+            .where(
+                TriageDraft.id == draft.id,
+                TriageDraft.status == "pending_review",
+                TriageDraft.incomplete.is_(False),
+            )
+            .values(**values)
+        )
+        if result.rowcount != 1:
+            db.session.rollback()
+            db.session.refresh(draft)
+            block_reason = _draft_approval_block_reason(draft)
+            if block_reason is not None and draft.status == "pending_review":
+                return jsonify({
+                    "error": block_reason,
+                    "draft": draft.to_dict(),
+                    "applied": False,
+                }), 400
+            return jsonify({
+                "error": (
+                    f"Draft is already '{draft.status}' and cannot be approved"
+                ),
+                "draft": draft.to_dict(),
+                "applied": bool(draft.applied),
+            }), 409
+
+        db.session.refresh(draft)
+        # Re-check effective completeness after the claim (flag alone is not enough).
+        block_reason = _draft_approval_block_reason(draft)
+        if block_reason is not None:
+            db.session.rollback()
+            db.session.refresh(draft)
+            return jsonify({
+                "error": block_reason,
+                "draft": draft.to_dict(),
+                "applied": False,
+            }), 400
+
+        record.category = draft.category
+        record.priority = draft.priority
+        record.updated_at = now
+        audit = _record_triage_decision(
+            g.current_staff.id, "triage_approve", draft.id
+        )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+
+    db.session.refresh(record)
+    db.session.refresh(draft)
+    bookings_after = [
+        _snapshot_booking(b)
+        for b in db.session.scalars(
+            db.select(Booking).where(Booking.request_id == draft.request_id)
+        ).all()
+    ]
+    return jsonify({
+        "draft_id": draft.id,
+        "request_id": draft.request_id,
+        "status": "approved",
+        "applied": True,
+        "bookings_unchanged": bookings_before == bookings_after,
+        "request": record.to_dict(),
+        "draft": draft.to_dict(),
+        "audit": audit.to_dict(),
+        "review_note": (
+            "Draft approved by staff. Category and priority were saved on "
+            "the support request; bookings were left unchanged."
+        ),
+    })
+
+
 @bp.post("/api/triage-drafts/<int:draft_id>/reject")
 @require_staff("staff", "supervisor")
 def reject_triage_draft(draft_id):
@@ -379,6 +757,17 @@ def _finalise_triage_draft(draft_id, new_status):
     if draft is None:
         return jsonify({"error": "Triage draft not found"}), 404
 
+    data, json_error = _optional_json_object()
+    if json_error is not None:
+        return json_error
+
+    decision_note = None
+    if isinstance(data, dict) and "decision_note" in data:
+        note = data.get("decision_note")
+        if note is not None and not isinstance(note, str):
+            return jsonify({"error": "decision_note must be a string"}), 400
+        decision_note = note.strip() if isinstance(note, str) else None
+
     record = db.session.get(SupportRequest, draft.request_id)
     before = _snapshot_request(record) if record is not None else None
     bookings_before = [
@@ -393,16 +782,36 @@ def _finalise_triage_draft(draft_id, new_status):
         if centre is not None:
             centres_before[centre.id] = centre.spaces_available
 
-    draft, changed = _close_triage_draft(draft, new_status)
-    if changed is None:
-        return jsonify({
-            "error": (
-                f"Draft is already '{draft.status}' and cannot become "
-                f"'{new_status}'"
-            ),
-            "draft": draft.to_dict(),
-            "applied": False,
-        }), 409
+    try:
+        draft, changed = _close_triage_draft(
+            draft,
+            new_status,
+            staff_id=g.current_staff.id,
+            decision_note=decision_note,
+        )
+        if changed is None:
+            return jsonify({
+                "error": (
+                    f"Draft is already '{draft.status}' and cannot become "
+                    f"'{new_status}'"
+                ),
+                "draft": draft.to_dict(),
+                "applied": False,
+            }), 409
+
+        audit = None
+        if changed:
+            audit = _record_triage_decision(
+                g.current_staff.id,
+                f"triage_{new_status}",
+                draft.id,
+            )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+
+    db.session.refresh(draft)
 
     if record is not None:
         db.session.refresh(record)
@@ -419,7 +828,7 @@ def _finalise_triage_draft(draft_id, new_status):
         if centre is not None:
             centres_after[centre.id] = centre.spaces_available
 
-    return jsonify({
+    payload = {
         "draft_id": draft.id,
         "request_id": draft.request_id,
         "status": draft.status,
@@ -433,4 +842,7 @@ def _finalise_triage_draft(draft_id, new_status):
             f"Draft marked {new_status}. Confirmed request and booking "
             "records were left unchanged."
         ),
-    })
+    }
+    if audit is not None:
+        payload["audit"] = audit.to_dict()
+    return jsonify(payload)
