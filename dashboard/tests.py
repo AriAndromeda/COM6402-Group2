@@ -5,10 +5,16 @@ from unittest.mock import patch as mock_patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
+from django.core.exceptions import PermissionDenied
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
 
-from dashboard.views import _get_json, get_staff_api_token, index
+from dashboard.views import (
+    FlaskApiAuthError,
+    _get_json,
+    get_staff_api_token,
+    index,
+)
 
 class TestDashboardMetrics:
     """Verify request metric counts are calculated correctly from API data."""
@@ -258,6 +264,17 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 404)
+
+    @patch("dashboard.views._get_json")
+    def test_flask_auth_failure_returns_403_not_404(self, mock_get):
+        """Rejected staff API tokens must not look like a missing request."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        mock_get.side_effect = FlaskApiAuthError(401)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 403)
 
     @patch("dashboard.views._get_json")
     @patch("dashboard.views.update_request_status")
@@ -528,11 +545,13 @@ class TestFlaskReadAuthHelpers(TestCase):
 
     @patch("dashboard.views.logger")
     @patch("dashboard.views.requests.get")
-    def test_get_json_logs_when_flask_denies_read(self, mock_get, mock_logger):
+    def test_get_json_raises_when_flask_denies_read(self, mock_get, mock_logger):
         mock_get.return_value = Mock(status_code=401)
 
-        self.assertIsNone(_get_json("/requests", token="staff-token"))
+        with self.assertRaises(FlaskApiAuthError) as raised:
+            _get_json("/requests", token="staff-token")
 
+        self.assertEqual(raised.exception.status_code, 401)
         mock_get.assert_called_once()
         self.assertEqual(
             mock_get.call_args.kwargs["headers"]["Authorization"],
@@ -540,6 +559,26 @@ class TestFlaskReadAuthHelpers(TestCase):
         )
         mock_logger.warning.assert_called_once()
         self.assertIn("denied", mock_logger.warning.call_args.args[0])
+
+    @patch("dashboard.views.requests.get")
+    def test_get_json_returns_none_for_missing_resource(self, mock_get):
+        mock_get.return_value = Mock(status_code=404)
+
+        self.assertIsNone(_get_json("/requests/999", token="staff-token"))
+
+    @patch("dashboard.views._get_json")
+    def test_dashboard_index_auth_failure_returns_403(self, mock_get):
+        factory = RequestFactory()
+        request = factory.get("/")
+        request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "queue_staff"
+        request.user.groups.filter.return_value.exists.return_value = True
+        mock_get.side_effect = FlaskApiAuthError(403)
+
+        with self.assertRaises(PermissionDenied):
+            index.__wrapped__(request)
 
 class TestUs07bSearchableQueue:
     """US07b: search and filter support requests on the dashboard."""
