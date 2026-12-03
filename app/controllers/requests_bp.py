@@ -1,12 +1,16 @@
 """Requests CRUD controller (US04c)."""
 
-from datetime import datetime, timezone
+from datetime import timezone
 
 from flask import Blueprint, g, jsonify, request
+from sqlalchemy import case, literal, update
+from sqlalchemy.exc import SQLAlchemyError
 
-# Resolve encrypt_field through the ``app`` package at call time so tests can
-# monkey-patch ``app.encrypt_field`` exactly as they did against the old
-# monolithic app.py (see test_us19's ``encryption_key`` fixture).
+# Resolve encrypt/decrypt helpers (and datetime for clock patching) through
+# the ``app`` package at call time so tests can monkey-patch
+# ``app.encrypt_field`` / ``app.datetime`` exactly as they did against the
+# old monolithic app.py (see test_us19's ``encryption_key`` fixture and
+# test_us12_first_start's Clock patch).
 import app
 
 from app.database import db
@@ -48,7 +52,7 @@ def list_requests():
     records = db.session.scalars(
         query.order_by(SupportRequest.id)
     ).all()
-    return jsonify([record.to_dict() for record in records])
+    return jsonify([_serialize_request(record) for record in records])
 
 
 # ---------------------------------------------------------------------------
@@ -59,17 +63,25 @@ def get_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Request not found"}), 404
-    return jsonify(record.to_dict())
+    return jsonify(_serialize_request(record))
 
 
 # ---------------------------------------------------------------------------
 # CREATE — receive JSON, validate, and save.
 # ---------------------------------------------------------------------------
+def _serialize_request(record):
+    return record.to_dict(
+        include_first_started_at=request.args.get("include") == "first_started_at"
+    )
+
+
 @bp.route("", methods=["POST"])
 def create_request():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Send a JSON object"}), 400
+    if "first_started_at" in data:
+        return jsonify({"error": "Cannot set first_started_at"}), 400
 
     # US04a: required fields must be present and non-empty.
     for field in ("description", "category", "area"):
@@ -133,7 +145,7 @@ def create_request():
     )
     db.session.add(record)
     db.session.commit()  # Save changes to SQLite.
-    return jsonify(record.to_dict()), 201
+    return jsonify(_serialize_request(record)), 201
 
 
 # ---------------------------------------------------------------------------
@@ -194,12 +206,21 @@ def update_request(request_id):
                 ), 400
             cleaned_values[field_name] = sanitize_input(area_raw)
 
-    # Phase 2: Apply all validated changes.
-    for field_name, value in cleaned_values.items():
-        setattr(record, field_name, value)
-
-    # Keep the modification timestamp accurate.
-    record.updated_at = datetime.now(timezone.utc)
+    # Phase 2: apply all validated changes in a single UPDATE.
+    now = app.datetime.now(timezone.utc)
+    cleaned_values["updated_at"] = now
+    if cleaned_values.get("status") == "in progress":
+        # Test the previous status and timestamp in the same write that
+        # changes status. A concurrent or repeated PATCH cannot overwrite a
+        # recorded first start.
+        cleaned_values["first_started_at"] = case(
+            (
+                (SupportRequest.status == "new")
+                & SupportRequest.first_started_at.is_(None),
+                literal(now, type_=SupportRequest.first_started_at.type),
+            ),
+            else_=SupportRequest.first_started_at,
+        )
 
     # US06: Record the authorised staff action.
     audit = AuditLog(
@@ -210,10 +231,23 @@ def update_request(request_id):
     )
 
     # Save the request update and audit record together.
-    db.session.add(audit)
-    db.session.commit()
+    try:
+        result = db.session.execute(
+            update(SupportRequest)
+            .where(SupportRequest.id == request_id)
+            .values(**cleaned_values)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 0:
+            db.session.rollback()
+            return jsonify({"error": "Request not found"}), 404
+        db.session.add(audit)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        raise
 
-    return jsonify(record.to_dict())
+    return jsonify(_serialize_request(record))
 
 
 # ---------------------------------------------------------------------------

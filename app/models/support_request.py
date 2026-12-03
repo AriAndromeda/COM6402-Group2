@@ -8,8 +8,45 @@ from datetime import datetime, timezone
 # ``encryption_key`` fixture).
 import app
 
+from sqlalchemy.types import String, TypeDecorator
+
 from app.database import db
 from app.utils.security import encode_for_output
+
+
+class RequestTimestamp(TypeDecorator):
+    """Read ISO request timestamps from SQLite, treating malformed values as missing."""
+
+    impl = String(32)
+    cache_ok = True
+
+    def __init__(self, *, utc_aware=False):
+        super().__init__()
+        self.utc_aware = utc_aware
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.utcoffset() is not None:
+            value = value.astimezone(timezone.utc)
+        elif self.utc_aware:
+            raise ValueError("A first-start timestamp must include a UTC offset")
+        if not self.utc_aware:
+            value = value.replace(tzinfo=None)
+        return value.isoformat(sep=" ", timespec="microseconds")
+
+    def process_result_value(self, value, dialect):
+        if not isinstance(value, str) or len(value) < 19 or value[10] not in (" ", "T"):
+            return None
+        try:
+            timestamp = datetime.fromisoformat(value)
+            if timestamp.utcoffset() is not None:
+                timestamp = timestamp.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            return None
+        if self.utc_aware:
+            return timestamp if timestamp.utcoffset() is not None else None
+        return timestamp.replace(tzinfo=None)
 
 
 class SupportRequest(db.Model):
@@ -28,8 +65,9 @@ class SupportRequest(db.Model):
     area = db.Column(db.String(80), nullable=False)
     priority = db.Column(db.String(20), nullable=False, default="medium")
     status = db.Column(db.String(20), nullable=False, default="new")
-    created_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(RequestTimestamp(), nullable=False)
     updated_at = db.Column(db.DateTime, nullable=False)
+    first_started_at = db.Column(RequestTimestamp(utc_aware=True), nullable=True)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -39,10 +77,12 @@ class SupportRequest(db.Model):
         if self.updated_at is None:
             self.updated_at = now
 
-    def to_dict(self):
+    def to_dict(self, *, include_first_started_at=False):
         """Turn a database object into JSON-friendly data."""
+        # Decrypt first (if encryption is enabled). HTML escaping is not
+        # applied here — Django templates escape on render.
         raw_description = app.decrypt_field(self.description)
-        return {
+        data = {
             "id": self.id,
             "description": encode_for_output(raw_description),
             "category": self.category,
@@ -52,3 +92,8 @@ class SupportRequest(db.Model):
             "created_at": str(self.created_at),
             "updated_at": str(self.updated_at),
         }
+        if include_first_started_at:
+            data["first_started_at"] = (
+                self.first_started_at.isoformat() if self.first_started_at else None
+            )
+        return data

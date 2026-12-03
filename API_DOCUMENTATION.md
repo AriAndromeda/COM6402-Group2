@@ -335,10 +335,12 @@ Example successful response (200 OK):
 ```json
 {
   "request_id": 1,
+  "draft_id": 12,
   "draft": true,
   "status": "pending_review",
   "applied": false,
   "request_unchanged": true,
+  "bookings_unchanged": true,
   "suggestion": {
     "summary": "Heat Shield case in Bolton: ...",
     "category": "cooling",
@@ -361,7 +363,23 @@ Example successful response (200 OK):
 }
 ```
 
-Staff accept/reject UI and draft isolation are covered by later US08 cards.
+### Draft isolation (US08b)
+
+Triage suggestions are stored in a separate `triage_draft` table. Confirmed
+support requests and bookings are never updated by generate / reject /
+abandon.
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/requests/{id}/triage/drafts` | List drafts for a request |
+| GET | `/api/triage-drafts/{draft_id}` | Fetch one draft |
+| POST | `/api/triage-drafts/{draft_id}/reject` | Mark draft rejected |
+| POST | `/api/triage-drafts/{draft_id}/abandon` | Mark draft abandoned |
+
+All require staff Bearer authentication. Reject/abandon responses include
+`request_unchanged`, `bookings_unchanged` and `centres_unchanged` so callers
+can verify live records were left alone. Applying an approved draft to the
+live request is US08c (not implemented here).
 
 ## 12. Running Automated Tests
 
@@ -385,6 +403,10 @@ Run US08a tests only:
 
 python -m pytest tests/test_us08a.py -v
 
+Run US08b tests only:
+
+python -m pytest tests/test_us08b.py -v
+
 ## 13. Limitations
 
 This is a local development API.
@@ -395,3 +417,36 @@ live providers require a secret API key in the environment.
 
 Further validation, integration and security testing
 will be required before production deployment.
+
+## 13. US12 historical waiting-time estimates
+
+The request API includes the read-only `first_started_at` field when callers
+pass `?include=first_started_at`. The default response schema is unchanged. It is
+`null` until an authorised update moves a request from `new` to
+`in progress` with no earlier recorded start. The value is an ISO 8601 UTC
+timestamp saved in the same transaction as the status and US06 audit record.
+Later edits or reopening preserve it. Requests already in progress at rollout,
+requests created in progress, and requests completed without a start remain
+unobserved unless a later `new` to `in progress` transition is recorded.
+
+The standard `python app.py` startup upgrades SQLite in place. For a server
+that imports the Flask application, run `python -m flask --app app init-db`
+against its configured database before starting the new version. The upgrade
+adds a nullable column and can be rerun. Existing rows and timestamps remain
+intact, with no inferred starts. Back up the SQLite database before rollout.
+
+The staff dashboard reports estimates for areas with requests still marked
+`new`. For each area it groups names case-insensitively and calculates
+`(first_started_at - created_at).total_seconds() / 60` per observed request.
+Legacy creation timestamps without an offset are interpreted as UTC, matching
+the original writer. Missing, malformed, reversed or future observations are
+excluded. The estimate is the median of at least five valid observations,
+shown to at most one decimal place with its sample count. Smaller samples
+display **Insufficient data**. The dashboard shows area-level aggregates.
+
+The median describes time to first processing, rather than time to a booking
+or completed service. It combines categories and priorities, uses the recorded
+area at dashboard read time, and includes all valid retained history. It does
+not model current staffing, queue size, or changes in demand. Recent rollout,
+reopened legacy requests, and changes in service patterns can affect how
+representative the estimate is.

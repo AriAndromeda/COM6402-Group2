@@ -13,6 +13,7 @@ Model-View-Controller architecture:
 """
 
 import os
+from datetime import datetime  # noqa: F401 – exposed as ``app.datetime`` for test clock patching
 
 from flask import Flask, jsonify
 
@@ -85,6 +86,14 @@ def create_app(config_overrides=None):
         log_security_event("ERROR_500", str(error))
         return jsonify({"error": "Internal server error"}), 500
 
+    # 5. Database initialisation CLI (US12 first-start schema migration).
+    from app.database import init_db
+
+    @app.cli.command("init-db")
+    def init_db_command():
+        """Initialise or upgrade the Flask database before serving requests."""
+        init_db()
+
     return app
 
 
@@ -94,7 +103,7 @@ def create_app(config_overrides=None):
 # package root must keep exposing them: ``from app import generate_staff_token``
 # and friends must continue to work unchanged.
 # ---------------------------------------------------------------------------
-from app.database import db          # noqa: E402 – must come after create_app()
+from app.database import db, init_db  # noqa: E402 – must come after create_app()
 from app.models import (             # noqa: E402
     SupportRequest,
     CoolingCentre,
@@ -102,6 +111,7 @@ from app.models import (             # noqa: E402
     StaffUser,
     AuditLog,
     SecurityAuditLog,
+    TriageDraft,
 )
 from app.utils import (              # noqa: E402
     ALLOWED_CATEGORIES,
@@ -121,6 +131,8 @@ from app.utils import (              # noqa: E402
     sanitize_input,
     validate_enum,
 )
+# US08b helper re-exported at package level (tests import it from ``app``).
+from app.controllers.llm_bp import _close_triage_draft  # noqa: E402
 
 # Build the default application so ``python app.py`` and tests work without
 # explicitly calling create_app().
