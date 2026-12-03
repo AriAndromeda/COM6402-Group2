@@ -34,19 +34,21 @@ A staff dashboard for managing cooling-centre support requests. The application 
 | `/api/requests/<id>/triage` | POST | Staff-only AI triage **draft** (persisted separately; does not auto-apply) |
 | `/api/requests/<id>/triage/drafts` | GET | List isolated triage drafts for a request (US08b) |
 | `/api/triage-drafts/<id>` | GET | Fetch one triage draft |
+| `/api/triage-drafts/<id>` | PATCH | Staff edit of a pending draft (does not apply) |
+| `/api/triage-drafts/<id>/approve` | POST | Approve draft; save category/priority on the request |
 | `/api/triage-drafts/<id>/reject` | POST | Reject a draft without changing confirmed records |
 | `/api/triage-drafts/<id>/abandon` | POST | Abandon a draft without changing confirmed records |
 
 **LLM adapter (US13):** defaults to safe **mock** mode. Optional live provider via `HEATSHIELD_LLM_*` env vars (requires `HEATSHIELD_LLM_ALLOW_EXTERNAL=true`). `/api/llm/generate` needs staff Bearer auth. Prompts max 2000 chars; fictional case text only. Rate limits / errors fall back to clearly labelled mock output. See `API_DOCUMENTATION.md`.
 
-**AI triage (US08a/US08b):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Generating, rejecting or abandoning drafts never updates the stored request or bookings. Incomplete cases are flagged instead of inventing details. Staff accept/apply is out of scope until US08c.
+**AI triage (US08a/US08b/US08c):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Staff can edit pending drafts, then **approve** (applies category/priority to the live request) or **reject/abandon** (leave confirmed records unchanged). Incomplete drafts cannot be approved until edited. Decisions are audit-logged to the responsible staff member.
 
 **Models:**
 
 - **SupportRequest** – `description`, `category`, `area`, `priority`, `status`, timestamps (`created_at`, `updated_at`). Statuses: `new`, `in progress`, `completed`.
 - **CoolingCentre** – `name`, `area`, `capacity`, `spaces_available`, `opening_hours`, `status` (open/closed).
 - **Booking** – Links a request to a centre with date, time, and spaces required.
-- **TriageDraft** – Isolated AI suggestion (`pending_review` / `rejected` / `abandoned`); never auto-applied.
+- **TriageDraft** – Isolated AI suggestion (`pending_review` / `rejected` / `abandoned` / `approved`); applies only after staff approval.
 
 ### Django Dashboard (`dashboard/`)
 

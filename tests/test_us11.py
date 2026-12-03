@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from importlib import import_module
 from threading import Barrier, current_thread
 
 import pytest
@@ -469,7 +470,7 @@ def test_booking_release_validates_input_membership_and_capacity(client, staff_h
     assert db.session.query(AuditLog).filter_by(action="duplicate_booking_cancelled").count() == 0
 
 
-@pytest.mark.parametrize("operation", ["status", "draft_generation", "draft_close"])
+@pytest.mark.parametrize("operation", ["status", "draft_generation", "draft_close", "draft_edit", "draft_approve"])
 def test_inflight_operations_cannot_write_after_a_merge(file_database, monkeypatch, operation):
     flask_app.init_db()
     headers = {"Authorization": f"Bearer {flask_app.provision_staff('race_reviewer')}"}
@@ -505,7 +506,7 @@ def test_inflight_operations_cannot_write_after_a_merge(file_database, monkeypat
         return {"summary": "This draft must not be persisted"}
 
     if operation == "draft_generation":
-        monkeypatch.setattr(flask_app, "generate_triage_draft", generate)
+        monkeypatch.setattr(import_module("app.controllers.llm_bp"), "generate_triage_draft", generate)
     event.listen(file_database, "before_cursor_execute", intercept_write)
     try:
         if operation == "status":
@@ -515,7 +516,12 @@ def test_inflight_operations_cannot_write_after_a_merge(file_database, monkeypat
             response = client.post(f"/api/requests/{second}/triage", headers=headers)
             expected = "Use the active canonical request"
         else:
-            response = client.post(f"/api/triage-drafts/{draft_id}/reject", headers=headers)
+            path = f"/api/triage-drafts/{draft_id}"
+            if operation == "draft_edit":
+                response = client.patch(path, headers=headers, json={"priority": "critical"})
+            else:
+                action = "reject" if operation == "draft_close" else "approve"
+                response = client.post(f"{path}/{action}", headers=headers)
             expected = "Triage history for a merged original is read-only"
     finally:
         event.remove(file_database, "before_cursor_execute", intercept_write)
@@ -576,3 +582,142 @@ def test_legacy_sqlite_upgrade_rolls_back_and_preserves_records(file_database):
         7, "confirmed", 2, None,
     )
     assert db.session.query(DuplicateFlag).count() == 0
+
+
+@pytest.mark.parametrize("operation", ["generation", "edit", "approve", "reject", "abandon"])
+def test_triage_winner_invalidates_merge_review_token(file_database, operation):
+    flask_app.init_db()
+    headers = {"Authorization": f"Bearer {flask_app.provision_staff('review_triage_winner')}"}
+    client = app.test_client()
+    first, second = submit(client), submit(client)
+    draft = TriageDraft(request_id=second, summary="Pending", category="cooling", priority="high",
+                        rationale="Fictional", support_option="Cooling")
+    db.session.add(draft)
+    db.session.commit()
+    path = f"/api/triage-drafts/{draft.id}"
+    reviewed_flag = flag_for(client, headers, first, second)
+    db.session.remove()
+    merge_thread = current_thread()
+    triage_won = False
+
+    def complete_triage():
+        with app.test_client() as worker:
+            if operation == "generation":
+                return worker.post(f"/api/requests/{second}/triage", headers=headers).status_code
+            if operation == "edit":
+                return worker.patch(path, headers=headers, json={"priority": "critical"}).status_code
+            return worker.post(f"{path}/{operation}", headers=headers).status_code
+
+    def before_merge(conn, cursor, statement, parameters, context, executemany):
+        nonlocal triage_won
+        if current_thread() is merge_thread and not triage_won and statement.startswith("UPDATE duplicate_flag SET"):
+            triage_won = True
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(complete_triage).result(timeout=10) == 200
+
+    event.listen(file_database, "before_cursor_execute", before_merge)
+    try:
+        stale = accept(client, headers, reviewed_flag, first)
+    finally:
+        event.remove(file_database, "before_cursor_execute", before_merge)
+    assert triage_won
+    assert stale.status_code == 409
+    assert "Request details changed" in stale.json["error"]
+    assert db.session.get(SupportRequest, second).merged_into_id is None
+    refreshed_flag = flag_for(client, headers, first, second)
+    assert refreshed_flag["review_token"] != reviewed_flag["review_token"]
+    assert accept(client, headers, refreshed_flag, first).status_code == 200
+
+
+def test_matching_handles_unicode_and_legacy_category_normalisation(client, staff_headers):
+    first = submit(client, "Jose\u0301   Stra\u00dfe", area="Caf\u00e9   Town")
+    db.session.get(SupportRequest, first).category = "  COOLING\t"
+    db.session.commit()
+    second = submit(client, "JOS\u00c9 STRASSE", area="CAFE\u0301 TOWN")
+    assert flag_for(client, staff_headers, first, second)["matched_fields"] == ["requester_name", "area", "category"]
+
+
+def test_triage_approval_reevaluates_new_category_match(client, staff_headers):
+    first = submit(client)
+    second = submit(client, category="welfare")
+    assert client.get(QUEUE, headers=staff_headers).json == []
+    draft = TriageDraft(request_id=second, summary="Cooling requested", category="cooling",
+                        priority="high", rationale="Staff assessed the request", support_option="Cooling")
+    db.session.add(draft)
+    db.session.commit()
+    assert client.post(f"/api/triage-drafts/{draft.id}/approve", headers=staff_headers).status_code == 200
+    assert flag_for(client, staff_headers, first, second)["decision"] == "pending"
+
+
+def test_merge_rolls_back_before_audit_insertion(client, staff_headers, monkeypatch):
+    controller = import_module("app.controllers.duplicates_bp")
+    first, second = submit(client), submit(client)
+    flag = flag_for(client, staff_headers, first, second)
+    monkeypatch.setitem(app.config, "PROPAGATE_EXCEPTIONS", False)
+
+    def fail_before_insert(*args):
+        body = db.session.get(SupportRequest, second)
+        assert body.merged_into_id == first
+        raise SQLAlchemyError("Forced failure before inserting audit")
+
+    monkeypatch.setattr(controller, "_duplicate_audit", fail_before_insert)
+    assert accept(client, staff_headers, flag, first).status_code == 500
+    assert db.session.get(SupportRequest, first).original_at_merge is None
+    assert db.session.get(SupportRequest, second).merged_into_id is None
+    assert db.session.get(DuplicateFlag, flag["id"]).decision == "pending"
+    assert db.session.query(AuditLog).filter_by(action="duplicate_accepted").count() == 0
+
+
+def test_combined_legacy_migration_rolls_back_all_upgrade_groups(file_database):
+    columns = {
+        "support_request": ("first_started_at", "requester_name", "merged_into_id", "original_at_merge"),
+        "booking": ("cancellation_reason",),
+        "triage_draft": ("staff_assessment_edited", "decided_at", "decision_note"),
+    }
+    with file_database.begin() as conn:
+        conn.exec_driver_sql("""
+            CREATE TABLE support_request (
+                id INTEGER PRIMARY KEY, description TEXT, category TEXT, area TEXT, priority TEXT,
+                status TEXT, created_at TEXT, updated_at DATETIME
+            )
+        """)
+        conn.exec_driver_sql("""
+            CREATE TABLE booking (
+                id INTEGER PRIMARY KEY, request_id INTEGER, centre_id INTEGER, booking_date TEXT,
+                booking_time TEXT, spaces_required INTEGER, status TEXT
+            )
+        """)
+        conn.exec_driver_sql("""
+            CREATE TABLE triage_draft (
+                id INTEGER PRIMARY KEY, request_id INTEGER, summary TEXT, category TEXT, priority TEXT,
+                rationale TEXT, support_option TEXT, incomplete BOOLEAN, missing_fields_json TEXT,
+                status TEXT, applied BOOLEAN, provider TEXT, mode TEXT, model TEXT, simulated BOOLEAN,
+                is_live BOOLEAN, generation_path TEXT, created_at DATETIME, updated_at DATETIME
+            )
+        """)
+        conn.exec_driver_sql("""
+            INSERT INTO support_request VALUES
+            (30, 'Preserved', 'cooling', 'Bolton', 'low', 'new', '2025-01-01 10:00:00', '2025-01-01 10:00:00')
+        """)
+        conn.exec_driver_sql("""
+            INSERT INTO triage_draft (id, request_id, summary, status) VALUES (3, 30, 'Saved', 'pending_review')
+        """)
+
+    def fail_after_triage_upgrade(conn, cursor, statement, params, ctx, many):
+        if statement.startswith("ALTER TABLE triage_draft ADD COLUMN decision_note"):
+            raise SQLAlchemyError("US08c migration failure")
+
+    event.listen(file_database, "after_cursor_execute", fail_after_triage_upgrade)
+    try:
+        with pytest.raises(SQLAlchemyError, match="US08c migration failure"):
+            flask_app.init_db()
+    finally:
+        event.remove(file_database, "after_cursor_execute", fail_after_triage_upgrade)
+    for table, names in columns.items():
+        assert set(names).isdisjoint({column["name"] for column in inspect(file_database).get_columns(table)})
+    flask_app.init_db()
+    flask_app.init_db()
+    for table, names in columns.items():
+        assert set(names) <= {column["name"] for column in inspect(file_database).get_columns(table)}
+    assert db.session.get(SupportRequest, 30).description == "Preserved"
+    assert db.session.get(TriageDraft, 3).summary == "Saved"
