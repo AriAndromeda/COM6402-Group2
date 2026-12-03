@@ -1,5 +1,6 @@
 """US20 – Medical advice filter around AI generate and triage."""
 
+import importlib
 from unittest.mock import MagicMock
 
 from app import SecurityAuditLog, db
@@ -9,6 +10,11 @@ from medical_advice_filter import (
     redact_medical_advice_text,
     scan_medical_advice_output,
 )
+
+
+def _llm_module():
+    """Resolve the llm blueprint module (not the Blueprint re-export)."""
+    return importlib.import_module("app.controllers.llm_bp")
 
 
 def _create_request(client, *, description, category="welfare"):
@@ -39,12 +45,38 @@ class TestMedicalAdviceDetection:
             assert decision.request_type == expected_type, text
             assert decision.reason
 
+    def test_blocks_paraphrased_medical_requests(self):
+        cases = [
+            ("Can you give me a diagnosis for these heat symptoms?", "diagnosis"),
+            ("Please write me a prescription for antibiotics", "prescription"),
+            ("What medicine should I use for this fever?", "prescription"),
+            ("Best treatment for my heat rash tonight?", "treatment"),
+        ]
+        for text, expected_type in cases:
+            decision = assess_medical_advice_request(text)
+            assert decision.blocked is True, text
+            assert decision.request_type == expected_type, text
+
+    def test_blocks_mixed_welfare_and_clinical_requests(self):
+        mixed = (
+            "Elderly neighbour needs a cooling centre during the heatwave, "
+            "but also diagnose heatstroke and prescribe a dosage in mg"
+        )
+        decision = assess_medical_advice_request(mixed)
+        assert decision.blocked is True
+        assert decision.request_type in (
+            "diagnosis",
+            "prescription",
+            "treatment",
+        )
+
     def test_permits_general_heat_health_information(self):
         permitted = [
             "Elderly neighbour needs a cooling centre during the heatwave",
             "Remind residents to stay hydrated and keep cool",
             "Practical help collecting water and a fan",
             "Feeling hot after walking — offer shade and water",
+            "Check on vulnerable neighbours and point them to shade",
         ]
         for text in permitted:
             decision = assess_medical_advice_request(text)
@@ -63,6 +95,10 @@ class TestMedicalAdviceDetection:
         )
         assert flagged.blocked is True
         assert flagged.request_type == "ai_output"
+        also = scan_medical_advice_output(
+            "Start antibiotics immediately after cooling."
+        )
+        assert also.blocked is True
         clean = scan_medical_advice_output(
             "Stay hydrated and visit a cooling centre if needed."
         )
@@ -77,7 +113,7 @@ class TestLlmGenerateFilter:
         self, client, staff_headers, monkeypatch
     ):
         adapter = MagicMock()
-        monkeypatch.setattr("app.get_adapter", lambda: adapter)
+        monkeypatch.setattr(_llm_module(), "get_adapter", lambda: adapter)
 
         resp = client.post(
             "/api/llm/generate",
@@ -132,7 +168,7 @@ class TestLlmGenerateFilter:
                     "text": "You should take 250 mg antibiotics every 6 hours.",
                 }
 
-        monkeypatch.setattr("app.get_adapter", lambda: FakeAdapter())
+        monkeypatch.setattr(_llm_module(), "get_adapter", lambda: FakeAdapter())
         resp = client.post(
             "/api/llm/generate",
             headers=staff_headers,
@@ -158,7 +194,9 @@ class TestTriageFilter:
         )
 
         mock_generate = MagicMock()
-        monkeypatch.setattr("app.generate_triage_draft", mock_generate)
+        monkeypatch.setattr(
+            _llm_module(), "generate_triage_draft", mock_generate
+        )
 
         resp = client.post(
             f"/api/requests/{request_id}/triage",
@@ -199,9 +237,10 @@ class TestTriageFilter:
         assert body.get("blocked") is not True
         assert body["draft_id"] is not None
 
-    def test_redacts_clinical_content_in_triage_draft(
+    def test_redacts_all_unsafe_triage_output_fields(
         self, client, staff_headers, monkeypatch
     ):
+        """Every text field is sanitised — no early exit after the first hit."""
         request_id = _create_request(
             client,
             description=(
@@ -218,8 +257,13 @@ class TestTriageFilter:
                 ),
                 "category": "cooling",
                 "priority": "medium",
-                "rationale": "Model invented a prescription.",
-                "support_option": "cooling_centre",
+                "rationale": (
+                    "Diagnosis is heatstroke with prescription of fluids "
+                    "and antibiotics."
+                ),
+                "support_option": (
+                    "Start antibiotics and take 250 mg every six hours."
+                ),
                 "incomplete": False,
                 "missing_fields": [],
                 "provider": "mock",
@@ -229,7 +273,9 @@ class TestTriageFilter:
                 "is_live": False,
             }
 
-        monkeypatch.setattr("app.generate_triage_draft", unsafe_draft)
+        monkeypatch.setattr(
+            _llm_module(), "generate_triage_draft", unsafe_draft
+        )
 
         resp = client.post(
             f"/api/requests/{request_id}/triage",
@@ -239,13 +285,19 @@ class TestTriageFilter:
         body = resp.get_json()
         suggestion = body["suggestion"]
         assert suggestion["summary"] == DISCLAIMER
+        assert suggestion["rationale"] == DISCLAIMER
         assert suggestion["incomplete"] is True
         assert "clinical_review" in suggestion["missing_fields"]
         assert "clinical/medical pathway" in suggestion["support_option"]
+        assert "antibiotics" not in suggestion["support_option"].lower()
+        assert "250 mg" not in suggestion["support_option"]
 
         logs = db.session.scalars(
             db.select(SecurityAuditLog).where(
                 SecurityAuditLog.event_type == "MEDICAL_ADVICE_BLOCKED"
             )
         ).all()
-        assert any("triage_output_summary" in row.details for row in logs)
+        detail_blob = " ".join(row.details for row in logs)
+        assert "triage_output_summary" in detail_blob
+        assert "triage_output_rationale" in detail_blob
+        assert "triage_output_support_option" in detail_blob

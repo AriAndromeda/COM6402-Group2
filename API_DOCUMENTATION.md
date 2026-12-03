@@ -310,6 +310,8 @@ returns HTTP **422** with `blocked: true`, a `disclaimer`, `redirects`
 heat-health prompts remain allowed. If model output still contains clinical
 instructions, `text` is replaced with the disclaimer and `blocked: true`
 is set on the 200 response. Blocks are audited as `MEDICAL_ADVICE_BLOCKED`.
+Detection is regex/keyword based (not clinical NLP) and may miss heavy
+paraphrase; it is a safeguard, not a guarantee.
 
 ## 11. AI Triage Draft (US08a)
 
@@ -334,7 +336,9 @@ support request. Incomplete or very short descriptions are flagged with
 US20: if the support-request description seeks clinical diagnosis,
 prescription or treatment advice, triage returns HTTP **422** with the same
 blocked payload shape as `/api/llm/generate` (disclaimer + healthcare
-redirects) and does not create a draft.
+redirects) and does not create a draft. When a draft is generated, every
+text field (`summary`, `rationale`, `support_option`) is scanned; unsafe
+fields are redacted before persistence (no early exit after the first hit).
 
 `provider`, `mode`, `model`, `simulated` and `is_live` reflect the
 adapter call that produced the draft. `generation_path` explains whether

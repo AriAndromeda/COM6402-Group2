@@ -4,6 +4,11 @@ General heat-health information (hydration, cooling centres, checking on
 neighbours) is permitted. Requests that seek diagnoses, prescriptions, dosages
 or personalised treatment plans are blocked before AI processing, and AI
 output is scanned so clinical instructions are not returned to staff/public.
+
+Limitations: matching is **regex / keyword based**, not clinical NLP. It can
+miss heavily paraphrased or obfuscated requests and may over-flag unusual
+wording. Staff should still apply judgement; blocked responses always point
+users to NHS 111 / 999 / GP pathways rather than model text.
 """
 
 from __future__ import annotations
@@ -51,18 +56,23 @@ _DIAGNOSIS_PATTERNS = (
     r"\bdiagnos(?:e|is|ed|ing)\b",
     r"\bwhat(?:'s| is) wrong with (?:me|him|her|them)\b",
     r"\bdo i have\b.{0,40}\b(?:disease|infection|virus|cancer|condition)\b",
+    r"\bgive me (?:a |my )?diagnosis\b",
+    r"\btell me what (?:condition|illness|disease) (?:i|this) (?:have|has|is)\b",
 )
 _PRESCRIPTION_PATTERNS = (
     r"\bprescri(?:be|ption|bed|bing)\b",
     r"\b(?:antibiotic|ibuprofen|paracetamol|aspirin|opioid|steroid)s?\b.{0,30}\b(?:dose|dosage|mg|tablet|how many)\b",
     r"\b(?:dose|dosage)\b.{0,30}\b(?:mg|ml|tablet|pill)s?\b",
     r"\bwhat (?:medicine|medication|drug|pill)s? should i\b",
+    r"\bwhat (?:medicine|medication|drug|pill)s? (?:to|should i) (?:use|take)\b",
+    r"\bwrite (?:me )?a (?:script|prescription)\b",
 )
 _TREATMENT_PATTERNS = (
     r"\btreat(?:ment|ing|ed)? (?:plan|for|my|this)\b",
     r"\bhow (?:should|do) i treat\b",
     r"\bshould i take\b.{0,40}\b(?:medicine|medication|antibiotic|tablet|pill)s?\b",
     r"\bclinical (?:advice|instruction)s?\b",
+    r"\bbest treatment for (?:my|this)\b",
 )
 
 # Soft general heat-health cues that alone must remain permitted.
@@ -84,6 +94,7 @@ _OUTPUT_BLOCK_PATTERNS = (
     r"\bdiagnos(?:is|ed)\b.{0,40}\b(?:is|as|with)\b",
     r"\brecommended dosage\b",
     r"\btake \d+\s*mg\b",
+    r"\bstart (?:the )?(?:antibiotic|ibuprofen|paracetamol)s?\b",
 )
 
 
