@@ -108,6 +108,45 @@ def test_centres_show_capacity_reservations_and_status(staff_browser, flask_dash
     assert response.content.count(b">Closed</span>") == 2
 
 
+def test_plain_text_api_areas_group_without_decoding_and_render_safely(
+    staff_browser, flask_dashboard_api, client
+):
+    plain_area = "St John's & <North>"
+    literal_area = "St John's &amp; <North>"
+    description = "St John's & <b>help</b> or literal &amp;"
+    for area in (plain_area, f"  {plain_area.upper()}  ", literal_area):
+        response = client.post("/api/requests", json={
+            "area": area, "description": description, "category": "welfare",
+        })
+        assert response.status_code == 201
+        assert response.json["area"] == area.strip()
+        assert response.json["description"] == description
+
+    api_rows = client.get("/api/requests").json
+    assert [row["area"] for row in api_rows] == [plain_area, plain_area.upper(), literal_area]
+    assert all(row["description"] == description for row in api_rows)
+
+    page = staff_browser.get(reverse("dashboard:index"))
+    assert page.status_code == 200
+    assert [(row["area"], row["total"], row["outstanding"]) for row in page.context["demand"]] == [
+        (plain_area, 2, 2), (literal_area, 1, 1),
+    ]
+    assert [(row["area"], row["pending"]) for row in page.context["waiting_times"]] == [
+        (plain_area, 2), (literal_area, 1),
+    ]
+    assert b"St John&#x27;s &amp; &lt;North&gt;" in page.content
+    assert b"St John&#x27;s &amp;amp; &lt;North&gt;" in page.content
+    escaped_description = b"St John&#x27;s &amp; &lt;b&gt;help&lt;/b&gt; or literal &amp;amp;"
+    assert escaped_description in page.content
+    assert b"<North>" not in page.content
+    assert b"<b>help</b>" not in page.content
+
+    detail = staff_browser.get(reverse("dashboard:request_detail", args=[api_rows[0]["id"]]))
+    assert detail.status_code == 200
+    assert escaped_description in detail.content
+    assert b"<b>help</b>" not in detail.content
+
+
 def test_waiting_times_use_real_history_and_show_only_areas_with_new_requests(
     staff_browser, flask_dashboard_api, client, staff_headers
 ):

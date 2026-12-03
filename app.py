@@ -23,7 +23,6 @@ encryption at rest (configurable via HEATSHIELD_ENCRYPTION_KEY), and
 security event logging for failed auth, rejected inputs, and access denials.
 """
 
-import html
 import hashlib
 import logging
 import os
@@ -38,6 +37,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.types import String, TypeDecorator
 
 from llm_adapter import get_adapter
+from triage import generate_triage_draft
 
 # US19: Security configuration and logging setup.
 logging.basicConfig(level=logging.INFO)
@@ -79,8 +79,8 @@ def log_security_event(event_type, details="", ip_address=None):
 def sanitize_input(value):
     """Sanitise user input for XSS/injection prevention (US19 AC1).
 
-    Returns a cleaned copy; does NOT HTML-escape — that happens at output time
-    via contextual encoding in model ``to_dict()``, avoiding double-encoding.
+    Returns a cleaned copy (trim). Does not HTML-escape: JSON APIs return
+    plain text, and the Django dashboard escapes once at template render.
     """
     if isinstance(value, str):
         return value.strip()
@@ -88,14 +88,12 @@ def sanitize_input(value):
 
 
 def encode_for_output(value):
-    """Contextual HTML-encoding for safe display (US19 AC1).
+    """Pass-through for API JSON fields (US19 AC1 / Sprint 2 hardening).
 
-    Applied at output time so the original data is preserved in storage and
-    only encoded when rendered — prevents double-encoding and preserves
-    legitimate characters such as parentheses, quotes, and angle brackets.
+    Previously HTML-escaped here, which double-encoded with Django autoescape
+    and broke display/search for characters like ``&`` and ``'``. JSON clients
+    receive raw Unicode; HTML views must escape at render time.
     """
-    if isinstance(value, str):
-        return html.escape(value)
     return value
 
 
@@ -221,7 +219,8 @@ class SupportRequest(db.Model):
 
     def to_dict(self, *, include_first_started_at=False):
         """Turn a database object into JSON-friendly data."""
-        # Decrypt first (if encryption is enabled), then encode for safe display.
+        # Decrypt first (if encryption is enabled). HTML escaping is not
+        # applied here — Django templates escape on render.
         raw_description = decrypt_field(self.description)
         data = {
             "id": self.id,
@@ -992,6 +991,88 @@ def llm_generate():
 
     result = get_adapter().generate(cleaned)
     return jsonify(result)
+
+
+# US08a – AI triage draft (staff review only; never auto-applies).
+@app.post("/api/requests/<int:request_id>/triage")
+@require_staff("staff", "supervisor")
+def triage_support_request(request_id):
+    """Generate an AI triage *draft* for a support request.
+
+    Returns summary, category, priority, rationale and support option for
+    staff review. Does not modify the stored support request.
+    """
+    record = db.session.get(SupportRequest, request_id)
+    if record is None:
+        return jsonify({"error": "Support request not found"}), 404
+
+    # Snapshot fields before triage so tests can prove nothing was applied.
+    before = {
+        "description": record.description,
+        "category": record.category,
+        "area": record.area,
+        "priority": record.priority,
+        "status": record.status,
+        "updated_at": str(record.updated_at),
+    }
+
+    draft_input = {
+        "description": decrypt_field(record.description),
+        "category": record.category,
+        "area": decrypt_field(record.area),
+        "priority": record.priority,
+        "status": record.status,
+    }
+    suggestion = generate_triage_draft(draft_input)
+
+    # Re-load and confirm the persisted row is unchanged.
+    db.session.refresh(record)
+    after = {
+        "description": record.description,
+        "category": record.category,
+        "area": record.area,
+        "priority": record.priority,
+        "status": record.status,
+        "updated_at": str(record.updated_at),
+    }
+    unchanged = before == after
+
+    # Provider/mode/simulated come from the adapter call inside triage — not
+    # from a separate status lookup that could disagree with how the draft
+    # was actually produced.
+    return jsonify({
+        "request_id": record.id,
+        "draft": True,
+        "status": "pending_review",
+        "applied": False,
+        "request_unchanged": unchanged,
+        "suggestion": {
+            key: suggestion[key]
+            for key in (
+                "summary",
+                "category",
+                "priority",
+                "rationale",
+                "support_option",
+                "incomplete",
+                "missing_fields",
+                "draft",
+                "status",
+                "applied",
+            )
+            if key in suggestion
+        },
+        "provider": suggestion.get("provider"),
+        "mode": suggestion.get("mode"),
+        "model": suggestion.get("model"),
+        "simulated": suggestion.get("simulated"),
+        "is_live": suggestion.get("is_live"),
+        "generation_path": suggestion.get("generation_path"),
+        "review_note": (
+            "Draft only — staff must review before any category, priority, "
+            "or support action is confirmed."
+        ),
+    })
 
 
 # US19 AC2/AC4: Supervisor-only endpoint for testing role-based access control.

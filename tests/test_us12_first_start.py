@@ -116,7 +116,8 @@ def isolated_sqlite(tmp_path, monkeypatch):
             engine.dispose()
 
 
-def test_legacy_migration_is_repeatable_and_preserves_requests(isolated_sqlite):
+@pytest.fixture
+def legacy_requests_db(isolated_sqlite):
     with isolated_sqlite.begin() as connection:
         connection.exec_driver_sql("""
             CREATE TABLE support_request (
@@ -132,12 +133,15 @@ def test_legacy_migration_is_repeatable_and_preserves_requests(isolated_sqlite):
               (7, 'Legacy request', 'cooling', 'Bolton', 'medium', 'in progress',
                '2025-07-01 10:00:00', '2025-07-01 11:00:00', 1)
         """)
+    return isolated_sqlite
 
+
+def test_legacy_migration_is_repeatable_and_preserves_requests(legacy_requests_db):
     for _ in range(2):
         result = app.test_cli_runner().invoke(args=["init-db"])
         assert result.exit_code == 0, result.exception
 
-    columns = {column["name"]: column for column in inspect(isolated_sqlite).get_columns("support_request")}
+    columns = {column["name"]: column for column in inspect(legacy_requests_db).get_columns("support_request")}
     assert columns["first_started_at"]["nullable"]
     assert "seeded" in columns
     response = app.test_client().get(f"/api/requests/7{INCLUDE_START}")
@@ -147,6 +151,31 @@ def test_legacy_migration_is_repeatable_and_preserves_requests(isolated_sqlite):
     assert response.json["created_at"] == "2025-07-01 10:00:00"
     assert response.json["updated_at"] == "2025-07-01 11:00:00"
     assert response.json["first_started_at"] is None
+
+
+def test_failed_schema_upgrade_rolls_back_and_can_be_retried(legacy_requests_db):
+    def fail_after_alter(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("ALTER TABLE support_request"):
+            raise SQLAlchemyError("Injected schema upgrade failure")
+
+    event.listen(legacy_requests_db, "after_cursor_execute", fail_after_alter)
+    try:
+        with pytest.raises(SQLAlchemyError, match="Injected schema upgrade failure"):
+            flask_module.init_db()
+    finally:
+        event.remove(legacy_requests_db, "after_cursor_execute", fail_after_alter)
+
+    assert inspect(legacy_requests_db).get_table_names() == ["support_request"]
+    columns = inspect(legacy_requests_db).get_columns("support_request")
+    assert "first_started_at" not in {column["name"] for column in columns}
+    with legacy_requests_db.connect() as connection:
+        assert connection.exec_driver_sql("SELECT id, description, seeded FROM support_request").all() == [
+            (7, "Legacy request", 1),
+        ]
+
+    flask_module.init_db()
+    with legacy_requests_db.connect() as connection:
+        assert connection.exec_driver_sql("SELECT id, first_started_at FROM support_request").all() == [(7, None)]
 
 
 def test_competing_transitions_keep_one_timestamp(isolated_sqlite, monkeypatch):
