@@ -1,15 +1,7 @@
 """Cooling centre model."""
 
-import html
-
 from app.database import db
-
-
-def encode_for_output(value):
-    """Contextual HTML-encoding for safe display (US19 AC1)."""
-    if isinstance(value, str):
-        return html.escape(value)
-    return value
+from app.utils.security import encode_for_output
 
 
 class CoolingCentre(db.Model):

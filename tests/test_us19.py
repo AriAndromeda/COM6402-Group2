@@ -145,35 +145,45 @@ def security_log_capture():
 
 
 class TestAC1InputSanitisation:
-    """All user inputs are sanitised; XSS prevented via contextual output encoding.
+    """User inputs are trimmed; SQL enums validated; JSON returns plain text.
 
-    Data is stored raw in the database and HTML-encoded only at display time,
-    avoiding double-encoding and preserving original data for legitimate use.
+    HTML escaping for the dashboard is Django autoescape at render time.
+    Escaping inside API JSON previously double-encoded with Django and broke
+    punctuation display/search (e.g. ``&``, ``'``).
     """
 
-    def test_xss_in_description_is_encoded_at_output(self, client):
-        """XSS payloads are stored raw but HTML-encoded when returned via API."""
-        payload = {"description": "<script>alert('xss')</script>", "category": "welfare", "area": "Bolton"}
+    def test_description_round_trips_plain_in_api_json(self, client):
+        """API JSON keeps the stored description text (no HTML entity encoding)."""
+        payload = {
+            "description": "<script>alert('xss')</script>",
+            "category": "welfare",
+            "area": "Bolton",
+        }
         resp = client.post("/api/requests", json=payload)
         assert resp.status_code == 201
         data = resp.get_json()
-        # Output must be HTML-encoded.
-        assert "&lt;script&gt;" in data["description"]
-        assert "<script>" not in data["description"]
+        assert data["description"] == "<script>alert('xss')</script>"
+        assert "&lt;script&gt;" not in data["description"]
 
-    def test_xss_in_area_is_encoded_at_output(self, client):
-        """XSS payloads in area are stored raw but encoded at output."""
-        payload = {"description": "test", "category": "welfare", "area": "<img src=x onerror=alert(1)>"}
+    def test_area_round_trips_plain_in_api_json(self, client):
+        """API JSON keeps area text without HTML-escaping."""
+        payload = {
+            "description": "test",
+            "category": "welfare",
+            "area": "<img src=x onerror=alert(1)>",
+        }
         resp = client.post("/api/requests", json=payload)
         assert resp.status_code == 201
         data = resp.get_json()
-        assert "&lt;img" in data["area"]
+        assert data["area"] == "<img src=x onerror=alert(1)>"
+        assert "&lt;img" not in data["area"]
 
-    def test_xss_in_patch_description_is_encoded(self, client, staff_headers):
-        """XSS payloads in PATCH description are encoded at output."""
-        create_resp = client.post("/api/requests", json={
-            "description": "test desc", "category": "welfare", "area": "Bolton"
-        })
+    def test_patch_description_round_trips_plain(self, client, staff_headers):
+        """PATCH responses also return plain description text."""
+        create_resp = client.post(
+            "/api/requests",
+            json={"description": "test desc", "category": "welfare", "area": "Bolton"},
+        )
         req_id = create_resp.get_json()["id"]
 
         patch_resp = client.patch(
@@ -183,54 +193,77 @@ class TestAC1InputSanitisation:
         )
         assert patch_resp.status_code == 200
         data = patch_resp.get_json()
-        assert "&lt;script&gt;" in data["description"]
+        assert data["description"] == "<script>alert('xss')</script>"
 
-    def test_xss_in_centre_name_is_encoded(self, client, staff_headers):
-        """XSS payloads in centre name are encoded at output."""
-        resp = client.post("/api/centres", headers=staff_headers, json={
-            "name": "<script>alert('xss')</script>",
-            "area": "Bolton",
-            "capacity": 10,
-        })
+    def test_centre_name_round_trips_plain(self, client, staff_headers):
+        """Centre name is returned plain in API JSON."""
+        resp = client.post(
+            "/api/centres",
+            headers=staff_headers,
+            json={
+                "name": "<script>alert('xss')</script>",
+                "area": "Bolton",
+                "capacity": 10,
+            },
+        )
         assert resp.status_code == 201
         data = resp.get_json()
-        assert "&lt;script&gt;" in data["name"]
+        assert data["name"] == "<script>alert('xss')</script>"
 
     def test_sql_injection_category_is_rejected(self, client):
         """SQL injection attempts in category are rejected (enum validation)."""
-        payload = {"description": "test", "category": "welfare'; DROP TABLE support_request;--", "area": "Bolton"}
+        payload = {
+            "description": "test",
+            "category": "welfare'; DROP TABLE support_request;--",
+            "area": "Bolton",
+        }
         resp = client.post("/api/requests", json=payload)
         assert resp.status_code == 400
 
     def test_sql_injection_via_parameterized_queries_is_safe(self, client):
         """SQL injection payloads in area are stored safely (parameterised queries)."""
-        payload = {"description": "test", "category": "welfare", "area": "Bolton'; DROP TABLE support_request;--"}
+        payload = {
+            "description": "test",
+            "category": "welfare",
+            "area": "Bolton'; DROP TABLE support_request;--",
+        }
         resp = client.post("/api/requests", json=payload)
         assert resp.status_code == 201
 
-    def test_legitimate_angle_brackets_preserved_in_storage(self, client):
-        """Legitimate angle brackets are stored raw and only encoded at output."""
-        payload = {"description": "Use <5mg dosage", "category": "medical", "area": "Bolton"}
+    def test_punctuation_and_ampersand_preserved_in_api_json(self, client):
+        """Characters like & and ' must not become HTML entities in API JSON."""
+        payload = {
+            "description": "Tom & Jerry need a cool space at O'Brien Hall",
+            "category": "cooling",
+            "area": "O'Brien",
+        }
         resp = client.post("/api/requests", json=payload)
         assert resp.status_code == 201
         data = resp.get_json()
-        # Output is encoded.
-        assert "&lt;5mg" in data["description"]
+        assert data["description"] == "Tom & Jerry need a cool space at O'Brien Hall"
+        assert data["area"] == "O'Brien"
+        assert "&amp;" not in data["description"]
+        assert "&#" not in data["description"]
+        assert "&amp;" not in data["area"]
+        assert "&#" not in data["area"]
 
-    def test_double_encoding_does_not_occur(self, client):
-        """Calling to_dict() twice should not double-encode."""
-        payload = {"description": "<script>alert('xss')</script>", "category": "welfare", "area": "Bolton"}
+    def test_get_does_not_html_entity_encode(self, client):
+        """Re-fetching a record must still return plain text, not entities."""
+        payload = {
+            "description": "Tom & Jerry <5mg",
+            "category": "medical",
+            "area": "Bolton",
+        }
         resp1 = client.post("/api/requests", json=payload)
         assert resp1.status_code == 201
-
-        # Fetch the same record again.
         req_id = resp1.get_json()["id"]
+
         resp2 = client.get(f"/api/requests/{req_id}")
         assert resp2.status_code == 200
         data2 = resp2.get_json()
-
-        # Both responses should have single encoding, not double.
-        assert "&amp;lt;script&amp;gt;" not in data2["description"]
+        assert data2["description"] == "Tom & Jerry <5mg"
+        assert "&amp;" not in data2["description"]
+        assert "&lt;" not in data2["description"]
 
 
 # ---------------------------------------------------------------------------

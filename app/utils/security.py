@@ -59,14 +59,10 @@ def sanitize_input(value):
 
 
 def encode_for_output(value):
-    """Contextual HTML-encoding for safe display (US19 AC1).
+    """Pass-through for API JSON fields (US19 AC1 / Sprint 2 hardening).
 
-    Applied at output time so the original data is preserved in storage and
-    only encoded when rendered — prevents double-encoding and preserves
-    legitimate characters such as parentheses, quotes, and angle brackets.
+    Previously HTML-escaped here, which double-encoded with Django autoescape
+    and broke display/search for characters like ``&`` and ``'``. JSON clients
+    receive raw Unicode; HTML views must escape at render time.
     """
-    import html
-
-    if isinstance(value, str):
-        return html.escape(value)
     return value

@@ -1,3 +1,4 @@
+[![codecov](https://codecov.io/gh/AriAndromeda/COM6402-Group2/branch/main/graph/badge.svg?token=RQ4IYSLJM8)](https://codecov.io/gh/AriAndromeda/COM6402-Group2)
 # Heat Shield – COM6402 Group 2
 
 A staff dashboard for managing cooling-centre support requests. The application consists of a **Flask REST API** that serves data and a **Django web dashboard** that displays live metrics to staff.
@@ -28,6 +29,13 @@ A staff dashboard for managing cooling-centre support requests. The application 
 | `/api/centres/<id>` | GET | Get a single centre |
 | `/api/bookings` | POST | Book spaces at a centre (reduces `spaces_available`) |
 | `/api/bookings/<id>` | GET | Get a booking by ID |
+| `/api/llm/status` | GET | LLM adapter status (provider/mode; never returns API keys) |
+| `/api/llm/generate` | POST | Staff-only advice generation via mock or OpenAI-compatible provider |
+| `/api/requests/<id>/triage` | POST | Staff-only AI triage **draft** (summary/category/priority/rationale/support option; does not auto-apply) |
+
+**LLM adapter (US13):** defaults to safe **mock** mode. Optional live provider via `HEATSHIELD_LLM_*` env vars (requires `HEATSHIELD_LLM_ALLOW_EXTERNAL=true`). `/api/llm/generate` needs staff Bearer auth. Prompts max 2000 chars; fictional case text only. Rate limits / errors fall back to clearly labelled mock output. See `API_DOCUMENTATION.md`.
+
+**AI triage (US08a):** `POST /api/requests/<id>/triage` returns a structured draft for staff review only. It never updates the stored request automatically. Incomplete cases are flagged instead of inventing details.
 
 **Models:**
 
@@ -176,11 +184,22 @@ Tests use an in-memory SQLite database for the Flask side and mocked HTTP respon
 
 ## Notes
 
-- **Authentication** – US06 provides Bearer-token authentication and role-based access control for protected Flask API write operations. The Django dashboard itself does not yet enforce user authentication. Dashboard access controls must be implemented before deployment.
+- **Authentication** – Protected Flask API operations require US06 staff Bearer tokens. Django dashboard access requires membership in the `Heat Shield Staff` group.
 - **Data persistence** – Both services use SQLite databases (`heatshield.db` for Flask, `db.sqlite3` for Django). These are ignored in `.gitignore`.
 - **Port fallback** – If port 5000 is occupied by another application, `start.sh` automatically starts Flask on port 5001 and updates the Django API URL accordingly.
-- **Security (US19)** – All user inputs are HTML-sanitised to prevent XSS attacks. Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
+- **Security (US19)** – User strings are trimmed; SQL injection is blocked by parameterised queries and enum validation. API JSON returns plain text (Django templates HTML-escape on render). Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
 
+
+## US24 – Public Account Creation
+
+After running `python manage.py migrate`, visit `/accounts/register/` to create
+a public account, then sign in at `/accounts/login/`. The account page at
+`/accounts/` includes a Sign out button. Django validates the username and
+password and stores a password hash. Public registration grants no staff or
+admin permissions. Staff continue to sign in at `/login/`.
+
+Run `python -m pytest tests/test_us24.py tests/test_us07c.py` to verify
+public authentication and staff access controls.
 
 ## US06 – Staff Authentication and Access Control
 
@@ -229,7 +248,7 @@ see `US06_SECURITY_DOCUMENTATION.md`.
 
 The API is hardened against common web threats:
 
-- **Input sanitisation** — All user strings are HTML-escaped before storage; SQL injection prevented by parameterised queries and enum validation.
+- **Input sanitisation** — User strings are trimmed; SQL injection prevented by parameterised queries and enum validation. API JSON keeps plain text; the Django dashboard HTML-escapes once at template render (avoids double-encoding with API `html.escape`).
 - **Generic error messages** — Global handlers return plain JSON errors. No stack traces or system internals leak to clients (debug mode off by default).
 - **Encryption at rest** — Request descriptions encrypted with Fernet when `HEATSHIELD_ENCRYPTION_KEY` is set; falls back to plain text in dev.
 - **Security event logging** — Failed auth, access denied, and rejected inputs are logged to `security_events.log`.

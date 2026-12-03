@@ -1,6 +1,5 @@
 """Support request model (US04c)."""
 
-import html
 from datetime import datetime, timezone
 
 # Resolve encrypt/decrypt helpers through the ``app`` package at call time so
@@ -10,13 +9,7 @@ from datetime import datetime, timezone
 import app
 
 from app.database import db
-
-
-def encode_for_output(value):
-    """Contextual HTML-encoding for safe display (US19 AC1)."""
-    if isinstance(value, str):
-        return html.escape(value)
-    return value
+from app.utils.security import encode_for_output
 
 
 class SupportRequest(db.Model):

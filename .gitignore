@@ -1,8 +1,11 @@
 # Python
 *.pyc
 __pycache__/
+.env
 .env/
+*.env
 instance/
+.coverage
 
 # Django
 db.sqlite3
