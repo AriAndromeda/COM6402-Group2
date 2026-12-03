@@ -1,0 +1,40 @@
+<h3><a href="{% url 'dashboard:request_detail' submission.id %}">Request {{ submission.id }}</a></h3>
+{% include "dashboard/duplicate_fields.html" %}
+{% if submission.original_at_merge %}
+    <details>
+        <summary>Request fields before the first merge</summary>
+        {% include "dashboard/duplicate_fields.html" with submission=submission.original_at_merge only %}
+    </details>
+{% endif %}
+<h4>Bookings</h4>
+<ul>
+    {% for booking in submission.bookings %}
+        <li>
+            Booking {{ booking.id }} · Centre {{ booking.centre_id }} · {{ booking.booking_date }}
+            {{ booking.booking_time }} · {{ booking.spaces_required }} spaces · {{ booking.status }}
+            {% if booking.cancellation_reason %}<p>Cancellation reason: {{ booking.cancellation_reason }}</p>{% endif %}
+            {% if allow_cancellation and booking.can_release %}
+                <form method="post" action="{% url 'dashboard:cancel_duplicate_booking' history.canonical_id booking.id %}">
+                    {% csrf_token %}
+                    <label for="cancel-{{ booking.id }}">Reason to release this reservation</label>
+                    <textarea id="cancel-{{ booking.id }}" name="reason" required maxlength="500"></textarea>
+                    <button type="submit">Cancel booking {{ booking.id }} and release spaces</button>
+                </form>
+            {% endif %}
+        </li>
+    {% empty %}<li>No bookings.</li>{% endfor %}
+</ul>
+<h4>Triage drafts</h4>
+<ul>
+    {% for draft in submission.triage_drafts %}
+        <li>
+            <details>
+                <summary>Draft {{ draft.id }} · {{ draft.status }} · {{ draft.category }} · {{ draft.priority }}</summary>
+                <p>{{ draft.summary }}</p>
+                <p>{{ draft.rationale }}</p>
+                <p>{{ draft.support_option }}</p>
+                <p>{{ draft.created_at }}</p>
+            </details>
+        </li>
+    {% empty %}<li>No triage drafts.</li>{% endfor %}
+</ul>

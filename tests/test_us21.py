@@ -368,12 +368,12 @@ def test_request_update_wins_while_approval_is_waiting_to_claim_draft(tmp_path, 
             assert stale.json["code"] == "request_review_stale"
             assert client.get(url, headers=headers).json == saved.json
             assert client.get(f"{request_url}/triage/drafts", headers=headers).json["drafts"][0]["request_review_current"] is False
-            assert client.get(request_url).json["priority"] == "critical"
+            assert client.get(request_url, headers=headers).json["priority"] == "critical"
             assert db.session.query(AuditLog).filter_by(action="triage_approve").count() == 0
             assert client.patch(url, headers=headers, json={"revision": 0, "rationale": "Old review edited"}).status_code == 200
             still_stale = client.post(f"{url}/approve", headers=headers, json={"revision": 1})
             assert still_stale.status_code == 409
-            reviewed = client.get(request_url).json
+            reviewed = client.get(request_url, headers=headers).json
             assert reviewed["priority"] == "critical"
             renewed = client.post(
                 f"{request_url}/triage/assessments", headers=headers,

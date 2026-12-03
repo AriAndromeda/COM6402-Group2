@@ -1,0 +1,44 @@
+{% extends "dashboard/duplicate_base.html" %}
+{% block title %}Duplicate review{% endblock %}
+{% block content %}
+<h1>Potential duplicate requests</h1>
+{% for flag in flags %}
+    <article>
+        <h2>Flag {{ flag.id }}</h2>
+        <p>{{ flag.justification }}</p>
+        <div class="comparison">
+            {% for row in flag.requests %}
+                <section class="submission">
+                    {% include "dashboard/duplicate_submission.html" with submission=row %}
+                    {% for original in row.originals %}
+                        {% include "dashboard/duplicate_submission.html" with submission=original %}
+                    {% endfor %}
+                </section>
+            {% endfor %}
+        </div>
+        <p>Compare statuses, priorities and bookings before choosing the active request.
+            Its status and priority will be used for ongoing work. Existing bookings stay reserved
+            until staff explicitly cancel one from the merged request’s history.</p>
+        <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="flag_id" value="{{ flag.id }}">
+            <input type="hidden" name="review_token" value="{{ flag.review_token }}">
+            <label for="canonical-{{ flag.id }}">Keep active</label>
+            <select id="canonical-{{ flag.id }}" name="canonical_id" required>
+                <option value="">Choose a request</option>
+                {% for row in flag.requests %}<option value="{{ row.id }}">Request {{ row.id }}</option>{% endfor %}
+            </select>
+            <button type="submit" name="decision" value="accept">Accept and merge</button>
+        </form>
+        <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="flag_id" value="{{ flag.id }}">
+            <label for="reason-{{ flag.id }}">Reason for keeping requests separate</label>
+            <textarea id="reason-{{ flag.id }}" name="reason" required maxlength="500"></textarea>
+            <button type="submit" name="decision" value="reject">Reject flag</button>
+        </form>
+    </article>
+{% empty %}
+    {% if not error %}<p>No potential duplicates are waiting for review.</p>{% endif %}
+{% endfor %}
+{% endblock %}

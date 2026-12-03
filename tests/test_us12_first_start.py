@@ -72,10 +72,10 @@ def test_clients_cannot_supply_first_started_at(client, staff_headers):
 
     assert client.patch(url, json={"status": "in progress"}).status_code == 401
     assert client.patch(url, json={"status": "in progress", **field}, headers=staff_headers).status_code == 400
-    saved = client.get(url).json
+    saved = client.get(url, headers=staff_headers).json
     assert saved["status"] == "new"
     assert saved["first_started_at"] is None
-    assert "first_started_at" not in client.get("/api/requests").json[0]
+    assert "first_started_at" not in client.get("/api/requests", headers=staff_headers).json[0]
 
 
 def test_first_start_rolls_back_when_audit_insert_fails(client, staff_headers, monkeypatch):
@@ -93,7 +93,7 @@ def test_first_start_rolls_back_when_audit_insert_fails(client, staff_headers, m
     finally:
         event.remove(AuditLog, "before_insert", reject_audit)
 
-    saved = client.get(url).json
+    saved = client.get(url, headers=staff_headers).json
     assert saved["status"] == "new"
     assert saved["first_started_at"] is None
     assert saved["updated_at"] == created.json["updated_at"]
@@ -144,7 +144,23 @@ def test_legacy_migration_is_repeatable_and_preserves_requests(legacy_requests_d
     columns = {column["name"]: column for column in inspect(legacy_requests_db).get_columns("support_request")}
     assert columns["first_started_at"]["nullable"]
     assert "seeded" in columns
-    response = app.test_client().get(f"/api/requests/7{INCLUDE_START}")
+
+    from hashlib import sha256
+
+    token = "legacy-read-token"
+    with app.app_context():
+        db.session.add(StaffUser(
+            username="legacy_reader",
+            role="staff",
+            is_active=True,
+            token_hash=sha256(token.encode()).hexdigest(),
+        ))
+        db.session.commit()
+
+    response = app.test_client().get(
+        f"/api/requests/7{INCLUDE_START}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
     assert response.status_code == 200
     assert response.json["description"] == "Legacy request"
     assert response.json["status"] == "in progress"

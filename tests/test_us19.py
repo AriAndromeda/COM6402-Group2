@@ -247,7 +247,7 @@ class TestAC1InputSanitisation:
         assert "&amp;" not in data["area"]
         assert "&#" not in data["area"]
 
-    def test_get_does_not_html_entity_encode(self, client):
+    def test_get_does_not_html_entity_encode(self, client, staff_headers):
         """Re-fetching a record must still return plain text, not entities."""
         payload = {
             "description": "Tom & Jerry <5mg",
@@ -258,7 +258,7 @@ class TestAC1InputSanitisation:
         assert resp1.status_code == 201
         req_id = resp1.get_json()["id"]
 
-        resp2 = client.get(f"/api/requests/{req_id}")
+        resp2 = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert resp2.status_code == 200
         data2 = resp2.get_json()
         assert data2["description"] == "Tom & Jerry <5mg"

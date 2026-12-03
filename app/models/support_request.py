@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 # ``encryption_key`` fixture).
 import app
 
+from sqlalchemy import update
 from sqlalchemy.types import String, TypeDecorator
 
 from app.database import db
@@ -68,6 +69,9 @@ class SupportRequest(db.Model):
     created_at = db.Column(RequestTimestamp(), nullable=False)
     updated_at = db.Column(db.DateTime, nullable=False)
     first_started_at = db.Column(RequestTimestamp(utc_aware=True), nullable=True)
+    requester_name = db.Column(db.Text, nullable=True)
+    merged_into_id = db.Column(db.Integer, db.ForeignKey("support_request.id"), nullable=True, index=True)
+    original_at_merge = db.Column(db.Text, nullable=True)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -97,3 +101,13 @@ class SupportRequest(db.Model):
                 self.first_started_at.isoformat() if self.first_started_at else None
             )
         return data
+
+
+def _lock_active_request(request_id):
+    """Acquire SQLite's write lock and verify the request is still active."""
+    return db.session.execute(
+        update(SupportRequest).where(
+            SupportRequest.id == request_id, SupportRequest.merged_into_id.is_(None)
+        ).values(merged_into_id=SupportRequest.merged_into_id)
+        .execution_options(synchronize_session=False)
+    ).rowcount == 1

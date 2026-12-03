@@ -19,30 +19,32 @@ def init_db():
         # Lock SQLite before checking the schema so concurrent upgrades serialize.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
         db.metadata.create_all(connection)
-        columns = inspect(connection).get_columns("support_request")
-        if not any(column["name"] == "first_started_at" for column in columns):
-            connection.exec_driver_sql(
-                "ALTER TABLE support_request ADD COLUMN first_started_at VARCHAR(32)"
-            )
-        # US08c: upgrade existing triage_draft tables from US08b-only schemas.
-        table_names = inspect(connection).get_table_names()
-        if "triage_draft" in table_names:
-            draft_columns = {
-                column["name"]
-                for column in inspect(connection).get_columns("triage_draft")
-            }
-            for name, sql_type in (
-                ("last_edited_by_staff_id", "INTEGER"),
-                ("staff_assessment_edited", "BOOLEAN DEFAULT 0 NOT NULL"),
-                ("decided_by_staff_id", "INTEGER"),
-                ("decided_at", "DATETIME"),
-                ("decision_note", "TEXT"),
-                ("origin", "VARCHAR(12) DEFAULT 'ai' NOT NULL"),
-                ("original_snapshot", "TEXT"),
-                ("reviewed_request_updated_at", "DATETIME"),
-                ("revision", "INTEGER DEFAULT 0 NOT NULL"),
-            ):
-                if name not in draft_columns:
-                    connection.exec_driver_sql(
-                        f"ALTER TABLE triage_draft ADD COLUMN {name} {sql_type}"
-                    )
+        additions = {
+            "support_request": {
+                "first_started_at": "VARCHAR(32)",
+                "requester_name": "TEXT",
+                "merged_into_id": "INTEGER REFERENCES support_request (id)",
+                "original_at_merge": "TEXT",
+            },
+            "booking": {"cancellation_reason": "TEXT"},
+            "triage_draft": {
+                "last_edited_by_staff_id": "INTEGER",
+                "staff_assessment_edited": "BOOLEAN DEFAULT 0 NOT NULL",
+                "decided_by_staff_id": "INTEGER",
+                "decided_at": "DATETIME",
+                "decision_note": "TEXT",
+                "origin": "VARCHAR(12) DEFAULT 'ai' NOT NULL",
+                "original_snapshot": "TEXT",
+                "reviewed_request_updated_at": "DATETIME",
+                "revision": "INTEGER DEFAULT 0 NOT NULL",
+            },
+        }
+        inspector = inspect(connection)
+        for table, fields in additions.items():
+            columns = {column["name"] for column in inspector.get_columns(table)}
+            for name, definition in fields.items():
+                if name not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_support_request_merged_into_id ON support_request (merged_into_id)"
+        )

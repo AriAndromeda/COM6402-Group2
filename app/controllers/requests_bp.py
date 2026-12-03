@@ -3,8 +3,7 @@
 from datetime import timezone
 
 from flask import Blueprint, g, jsonify, request
-from sqlalchemy import case, literal, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import case, literal, or_, update
 
 # Resolve encrypt/decrypt helpers (and datetime for clock patching) through
 # the ``app`` package at call time so tests can monkey-patch
@@ -13,9 +12,11 @@ from sqlalchemy.exc import SQLAlchemyError
 # test_us12_first_start's Clock patch).
 import app
 
+from app.controllers.duplicates_bp import _duplicate_error, _flag_duplicates, _valid_requester_name
 from app.database import db
 from app.models.audit_log import AuditLog
-from app.models.support_request import SupportRequest
+from app.models.duplicate_flag import DuplicateFlag
+from app.models.support_request import SupportRequest, _lock_active_request
 from app.utils.auth import require_staff
 from app.utils.security import log_security_event, sanitize_input
 from app.utils.validation import (
@@ -31,14 +32,29 @@ from app.utils.validation import (
 bp = Blueprint("requests", __name__, url_prefix="/api/requests")
 
 
+def _matches_free_text(record, needle):
+    """Case-insensitive description substring or exact id match (dashboard parity).
+
+    Description is decrypted first so search still works when US19 encryption
+    at rest is enabled (ciphertext cannot be matched with SQL LIKE).
+    """
+    if needle == str(record.id):
+        return True
+    description = app.decrypt_field(record.description)
+    if description is None:
+        return False
+    return needle in str(description).lower()
+
+
 # ---------------------------------------------------------------------------
-# READ — list all requests (public, optionally filtered).
+# READ — list all requests (staff-only; optionally filtered).
 # ---------------------------------------------------------------------------
 @bp.route("", methods=["GET"])
+@require_staff("staff", "supervisor")
 def list_requests():
-    query = db.select(SupportRequest)
+    query = db.select(SupportRequest).where(SupportRequest.merged_into_id.is_(None))
 
-    # Example: GET /api/requests?status=new&area=Bolton
+    # Example: GET /api/requests?status=new&area=Bolton&q=water
     for field in ("category", "area", "priority", "status"):
         value = request.args.get(field)
         if value:
@@ -52,13 +68,24 @@ def list_requests():
     records = db.session.scalars(
         query.order_by(SupportRequest.id)
     ).all()
+
+    # Free-text ``q`` (Sprint 2 hardening): filter after enum/area SQL so
+    # encrypted descriptions can be decrypted before matching.
+    raw_q = request.args.get("q")
+    if isinstance(raw_q, str) and raw_q.strip():
+        needle = raw_q.strip().lower()
+        records = [
+            record for record in records if _matches_free_text(record, needle)
+        ]
+
     return jsonify([_serialize_request(record) for record in records])
 
 
 # ---------------------------------------------------------------------------
-# READ — one request by ID.
+# READ — one request by ID (staff-only).
 # ---------------------------------------------------------------------------
 @bp.route("/<int:request_id>", methods=["GET"])
+@require_staff("staff", "supervisor")
 def get_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
@@ -82,6 +109,13 @@ def create_request():
         return jsonify({"error": "Send a JSON object"}), 400
     if "first_started_at" in data:
         return jsonify({"error": "Cannot set first_started_at"}), 400
+    if "merged_into_id" in data:
+        return jsonify({"error": "Cannot set merged_into_id"}), 400
+    requester_name = data.get("requester_name")
+    if requester_name is not None:
+        requester_name = _valid_requester_name(requester_name)
+        if requester_name is None:
+            return jsonify({"error": "requester_name must contain 1 to 120 characters, including a letter or number"}), 400
 
     # US04a: required fields must be present and non-empty.
     for field in ("description", "category", "area"):
@@ -142,9 +176,17 @@ def create_request():
         area=sanitize_input(area_raw),
         priority=priority_clean,
         status=status_clean,
+        requester_name=app.encrypt_field(requester_name),
     )
     db.session.add(record)
-    db.session.commit()  # Save changes to SQLite.
+    try:
+        # The INSERT serialises matching for concurrent submissions.
+        db.session.flush()
+        _flag_duplicates(record)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
     return jsonify(_serialize_request(record)), 201
 
 
@@ -157,6 +199,8 @@ def update_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Request not found"}), 404
+    if record.merged_into_id is not None:
+        return jsonify({"error": "Use the active canonical request"}), 409
 
     data = request.get_json(silent=True)
     allowed_fields = ("description", "category", "area", "priority", "status")
@@ -234,16 +278,18 @@ def update_request(request_id):
     try:
         result = db.session.execute(
             update(SupportRequest)
-            .where(SupportRequest.id == request_id)
+            .where(SupportRequest.id == request_id, SupportRequest.merged_into_id.is_(None))
             .values(**cleaned_values)
             .execution_options(synchronize_session=False)
         )
         if result.rowcount == 0:
-            db.session.rollback()
-            return jsonify({"error": "Request not found"}), 404
+            return _duplicate_error("Request is no longer active")
+        if "area" in cleaned_values or "category" in cleaned_values:
+            db.session.refresh(record)
+            _flag_duplicates(record)
         db.session.add(audit)
         db.session.commit()
-    except SQLAlchemyError:
+    except Exception:
         db.session.rollback()
         raise
 
@@ -259,6 +305,13 @@ def delete_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Request not found"}), 404
+
+    if not _lock_active_request(request_id):
+        return _duplicate_error("Merged originals are retained")
+    if db.session.scalar(db.select(DuplicateFlag.id).where(
+        or_(DuplicateFlag.left_id == request_id, DuplicateFlag.right_id == request_id)
+    ).limit(1)) is not None:
+        return _duplicate_error("Requests with duplicate review history are retained")
 
     # Preserve the request ID before deletion
     deleted_request_id = record.id

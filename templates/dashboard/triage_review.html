@@ -28,6 +28,24 @@
     <p>Recommendations require staff review. Saving an assessment leaves the request unchanged.
         Applying an assessment updates its category and priority.</p>
     {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    {% if medical_block %}
+        <section aria-label="Medical advice limitation">
+            <p>{{ medical_block.disclaimer }}</p>
+            <ul>
+                {% for service in medical_block.redirects %}
+                    <li>
+                        {% if service.url %}<a href="{{ service.url }}">{{ service.name }}</a>{% else %}{{ service.name }}{% endif %}
+                        {% if service.contact and service.contact not in service.name %} ({{ service.contact }}){% endif %}
+                        {{ service.note }}
+                    </li>
+                {% endfor %}
+            </ul>
+        </section>
+    {% endif %}
+    {% if request_retired %}
+        <p>Triage history for this merged original is read-only. Use the active request for new assessments.</p>
+        <p><a href="{% url 'dashboard:duplicate_history' request_id %}">Find the active request in linked submissions</a></p>
+    {% else %}
     <form method="post">
         {% csrf_token %}
         <button name="action" value="generate">Generate AI recommendation</button>
@@ -40,6 +58,7 @@
             <button name="action" value="manual">Save staff assessment</button>
         </form>
     </details>
+    {% endif %}
     {% for draft in drafts %}
         <article>
             <h2>Draft {{ draft.id }} · {{ draft.status_label|capfirst }}</h2>
@@ -58,6 +77,9 @@
                             {% if original.source == "structured_fallback" %}<p>Rule-based fallback recommendation.</p>{% endif %}
                             {% if original.source == "live" %}<p>Live AI recommendation. Staff review required.</p>{% endif %}
                             {% if original.attempted_provider %}<p>Provider contacted: {{ original.attempted_provider }}.</p>{% endif %}
+                            {% if original.medical_content_redacted %}
+                                <p>Clinical AI content was removed before this recommendation was saved. Write your own assessment before applying it.</p>
+                            {% endif %}
                             {% if original.incomplete %}<p>Insufficient information for a reliable AI recommendation.</p>{% endif %}
                             {% if original.missing_fields %}
                                 <p>Missing request details: {{ original.missing_fields|join:", " }}.</p>
@@ -69,7 +91,7 @@
                 </section>
                 <section>
                     <h3>Working assessment</h3>
-                    {% if draft.status == "pending_review" %}
+                    {% if draft.status == "pending_review" and not request_retired %}
                         {% if draft.request_review_current is False %}
                             <p>This draft does not match the current request. Review the confirmed request and save a new assessment before applying a decision.</p>
                         {% endif %}
@@ -78,7 +100,7 @@
                             <input type="hidden" name="draft_id" value="{{ draft.id }}">
                             <input type="hidden" name="revision" value="{{ draft.revision }}">
                             {% include "dashboard/triage_fields.html" with assessment=draft prefix=draft.id %}
-                            {% if draft.generation_path == "incomplete_guard" %}
+                            {% if draft.generation_path == "incomplete_guard" or draft.original_recommendation.medical_content_redacted %}
                                 <p>Replace the placeholder summary, rationale and support option with your own assessment, or use the staff assessment form.</p>
                             {% endif %}
                             {% if draft.incomplete or draft.missing_fields %}

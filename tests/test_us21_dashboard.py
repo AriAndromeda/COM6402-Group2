@@ -233,3 +233,35 @@ def test_review_explains_request_conflict_without_retrying(staff_browser, monkey
     assert b"Open the request and save a new assessment" in result.content
     assert b"Apply saved assessment" not in result.content
     assert [call.args[0] for call in api.call_args_list] == ["GET", "POST"]
+
+
+def test_retired_review_page_shows_read_only_history(staff_browser, monkeypatch):
+    api = Mock(return_value=_response(200, {"request_retired": True, "drafts": [{
+        "id": 5, "request_id": 7, "revision": 0, "status": "pending_review",
+        "summary": "Historical staff assessment", "origin": "staff",
+    }]}))
+    monkeypatch.setattr("dashboard.views.requests.request", api)
+    response = staff_browser.get(reverse("dashboard:triage_review", args=[7]))
+    assert response.status_code == 200
+    assert b"Historical staff assessment" in response.content
+    assert b"merged original is read-only" in response.content
+    assert reverse("dashboard:duplicate_history", args=[7]).encode() in response.content
+    for action in ("generate", "manual", "save", "approve", "reject", "abandon"):
+        assert f'value="{action}"'.encode() not in response.content
+
+
+def test_dashboard_displays_redaction_and_uses_only_trusted_medical_links(staff_browser, monkeypatch):
+    listing = _listing([{"id": 5, "revision": 0, "status": "pending_review", "origin": "ai",
+                        "original_recommendation": {"source": "live", "medical_content_redacted": True}}])
+    api = Mock(side_effect=[listing, _response(422, {"blocked": True, "filter": "medical_advice", "source": "triage",
+        "disclaimer": "<script>private content</script>",
+        "redirects": [{"url": "javascript:alert(1)", "name": "untrusted"}],
+    })])
+    monkeypatch.setattr("dashboard.views.requests.request", api)
+    response = staff_browser.post(reverse("dashboard:triage_review", args=[7]), {"action": "generate"})
+    assert response.status_code == 422
+    assert b"Clinical AI content was removed" in response.content
+    assert b"Live AI recommendation" in response.content
+    assert b"https://111.nhs.uk/" in response.content
+    assert b"javascript:" not in response.content
+    assert b"private content" not in response.content

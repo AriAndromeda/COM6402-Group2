@@ -29,9 +29,12 @@ Successful response (200 OK):
 
 Endpoint: GET /api/requests
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 Purpose:
 Retrieve support requests, optionally filtered by
-category, status, priority or area.
+category, status, priority, area or free-text query.
 
 Supported query parameters:
 
@@ -41,10 +44,11 @@ Supported query parameters:
 | status | Current request status | new |
 | priority | Request priority | high |
 | area | Geographical area | Bolton |
+| q | Free-text search (description substring or exact request id) | water |
 
 Example:
 
-GET /api/requests?category=welfare&priority=high&area=Bolton
+GET /api/requests?category=welfare&priority=high&area=Bolton&q=water
 
 Successful response (200 OK):
 
@@ -95,6 +99,9 @@ Invalid request:
 ## 4. Retrieve a Support Request
 
 Endpoint: GET /api/requests/{id}
+
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
 
 200 OK – Returns the matching support request.
 
@@ -153,6 +160,9 @@ Invalid request:
 
 Endpoint: GET /api/centres
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 Successful response:
 200 OK – Returns a JSON list of cooling centres.
 
@@ -161,6 +171,9 @@ An empty list is returned when no centres exist.
 ### 7.3 Retrieve a Cooling Centre by ID
 
 Endpoint: GET /api/centres/{id}
+
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
 
 Successful response:
 200 OK – Returns the requested cooling centre.
@@ -171,10 +184,10 @@ Not found:
 ## 8. Booking Endpoints
 
 POST /api/bookings
-Create a booking (201 Created).
+Create a booking (201 Created). Requires staff Bearer authentication.
 
 GET /api/bookings/{id}
-Retrieve a booking (200 OK or 404 Not Found).
+Retrieve a booking (200 OK or 404 Not Found). Requires staff Bearer authentication.
 
 Booking requests include:
 - request_id
@@ -223,6 +236,10 @@ Status:
 - Area filtering is case-insensitive.
 - Category, status and priority matching is
   case-sensitive.
+- Free-text ``q`` matches case-insensitively against
+  the request description (substring) or the exact
+  request id. Descriptions are decrypted before
+  matching when encryption at rest is enabled.
 - Results are ordered by request ID.
 - Searches with no matches return 200 OK and [].
 - Unrecognised query parameters are ignored.
@@ -303,6 +320,16 @@ disabled, the adapter falls back to mock mode. Fallback responses set
 `[SIMULATED / MOCK FALLBACK]` so mock output is never mistaken for a
 live model reply.
 
+US20 medical-advice filter: prompts that ask for a diagnosis, prescription,
+dosage or personalised treatment are **not** sent to the adapter. The API
+returns HTTP **422** with `blocked: true`, a `disclaimer`, `redirects`
+(NHS 111 / 999 / NHS website / GP), `request_type` and `reason`. General
+heat-health prompts remain allowed. If model output still contains clinical
+instructions, `text` is replaced with the disclaimer and `blocked: true`
+is set on the 200 response. Blocks are audited as `MEDICAL_ADVICE_BLOCKED`.
+Detection is regex/keyword based (not clinical NLP) and may miss heavy
+paraphrase; it is a safeguard, not a guarantee.
+
 ## 11. AI Triage Draft (US08a)
 
 Endpoint: POST /api/requests/{id}/triage
@@ -322,6 +349,13 @@ The response always sets `draft: true`, `applied: false` and
 `status: "pending_review"`. Triage **does not** change the stored
 support request. Incomplete or very short descriptions are flagged with
 `suggestion.incomplete: true` and do not invent missing personal details.
+
+US20: if the support-request description seeks clinical diagnosis,
+prescription or treatment advice, triage returns HTTP **422** with the same
+blocked payload shape as `/api/llm/generate` (disclaimer + healthcare
+redirects) and does not create a draft. When a draft is generated, every
+text field (`summary`, `rationale`, `support_option`) is scanned; unsafe
+fields are redacted before persistence (no early exit after the first hit).
 
 `provider`, `mode`, `model`, `simulated` and `is_live` reflect the
 adapter call that produced the draft. `generation_path` explains whether
@@ -468,6 +502,63 @@ not model current staffing, queue size, or changes in demand. Recent rollout,
 reopened legacy requests, and changes in service patterns can affect how
 representative the estimate is.
 
+## 14. US11 duplicate detection and review
+
+`POST /api/requests` accepts an optional `requester_name` string of 1–120
+characters after trimming, with at least one letter or number and no control
+characters. Omission and JSON `null` keep the request eligible
+for ordinary intake without generating name-based matches. The public intake
+response and staff-authenticated ordinary request reads omit requester names. A potential match requires the same
+normalised name, area and category. Normalisation applies Unicode canonical
+normalisation, case folding, and whitespace collapsing, preserving punctuation
+and literal entity text. A match requires staff review before any merge.
+
+The following endpoints require the existing staff or supervisor Bearer token.
+Successful responses containing review data use `Cache-Control: no-store`.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/duplicate-flags` | List pending, currently valid flags with justification, compared submissions, and a review token. |
+| `GET /api/duplicate-flags/{id}` | Read a flag and its decision, including the reason and staff ID when recorded. |
+| `POST /api/duplicate-flags/{id}/accept` | Accept with `canonical_id` and the comparison's `review_token`. The canonical request retains its operational status and priority. |
+| `POST /api/duplicate-flags/{id}/reject` | Keep both requests separate with a required `reason` of 1–500 characters after trimming. |
+| `GET /api/requests/{id}/duplicate-history` | Read the active request and original submissions, bookings and triage drafts, from either request ID. |
+| `POST /api/requests/{canonical_id}/duplicate-history/bookings/{booking_id}/cancel` | Cancel a specific redundant confirmed booking with a required `reason` of 1–500 characters. |
+
+A stale review, a conflicting decision, or an attempt to change a merged source
+returns HTTP 409. The request list excludes merged sources, but an existing
+request detail URL can still retrieve the original submission with a staff or
+supervisor Bearer token. History rejects a corrupt link to an inactive canonical
+record with HTTP 409.
+Staff history shows the original data, including conflicting priorities and
+statuses. It retains the canonical request fields from before its first merge
+even after later edits. Merging keeps each booking and draft attached to its original request
+and leaves centre capacity unchanged. Archived triage drafts remain readable.
+Explicit cancellation retains the booking and restores its reserved spaces once.
+Seeded demo bookings do not count as reservations. The last confirmed reservation
+in a merged group is protected by this workflow. Staff decisions and cancellations produce
+US06 audit entries. Requests with duplicate review history are protected from
+ordinary deletion and supervisor bulk purge.
+
+The standard Flask startup and `python -m flask --app app init-db` apply a
+transactional, repeatable SQLite upgrade. It adds nullable request and booking
+fields and the duplicate-flag table without backfilling names or changing
+existing records. In deployments with `HEATSHIELD_ENCRYPTION_KEY`, names,
+pre-merge snapshots and decision reasons use the existing Fernet helpers. Use fictional data in local
+development without encryption. The staff dashboard exposes the workflow under
+**Review potential duplicates**.
+
+The US11 columns and duplicate-pair table are initialised by the same
+transactional SQLite `init-db` upgrade as US08c and US12. Restarting the
+initialisation preserves existing requests, bookings and triage records.
+
+Merged original requests remain readable in the staff duplicate and triage
+history. Operational writes to a merged original, including new triage
+generation, draft editing, approval, rejection and abandonment, return
+`409 Conflict`. Staff must use the active canonical request for new work.
+A draft or booking change on either submission invalidates the duplicate
+merge's review token and requires staff to reload the comparison.
+
 ## US21 staff triage review and transparency
 
 The staff request detail links to a protected triage review page. Staff can
@@ -519,3 +610,13 @@ saving a draft leave the confirmed request unchanged.
 The transactional `init-db` upgrade adds origin, snapshot, revision and
 reviewed-request timestamp columns. Existing records remain intact and
 original recommendations or review versions are not inferred for them.
+
+When US20 blocks AI generation, the dashboard presents the medical-advice
+disclaimer and healthcare links from the application. No AI draft is created.
+An authorised staff member can still save a manual welfare assessment.
+US20 scans all three free-text recommendation fields before snapshot capture.
+The original snapshot records `medical_content_redacted` and contains only
+the sanitised recommendation. Clearing the incomplete flags alone cannot
+approve a redacted draft. Staff must supply their own assessment text.
+Merged originals remain readable in staff history. AI generation, manual
+assessment creation and draft mutations on a merged original return `409`.
