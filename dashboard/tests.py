@@ -1,17 +1,14 @@
 """Tests for the US07a staff dashboard – metrics and availability calculations."""
 
-from unittest.mock import patch
-from django.test import RequestFactory
-from dashboard.views import index
 from unittest.mock import Mock, patch
+from unittest.mock import patch as mock_patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 from django.urls import reverse
 
-from unittest.mock import patch as mock_patch
-from dashboard.views import get_staff_api_token
+from dashboard.views import _get_json, get_staff_api_token, index
 
 class TestDashboardMetrics:
     """Verify request metric counts are calculated correctly from API data."""
@@ -516,9 +513,33 @@ class US07cCredentialSecurityTests(TestCase):
 
         self.assertIsNone(get_staff_api_token(self.user))
 
+    def test_non_string_username_cannot_resolve_token(self):
+        self.user.username = 12345
+
+        self.assertIsNone(get_staff_api_token(self.user))
+
     def test_missing_environment_token_is_rejected(self):
         with mock_patch.dict("os.environ", {}, clear=True):
             self.assertIsNone(get_staff_api_token(self.user))
+
+
+class TestFlaskReadAuthHelpers(TestCase):
+    """Cover staff-read helpers used after locking Flask GETs."""
+
+    @patch("dashboard.views.logger")
+    @patch("dashboard.views.requests.get")
+    def test_get_json_logs_when_flask_denies_read(self, mock_get, mock_logger):
+        mock_get.return_value = Mock(status_code=401)
+
+        self.assertIsNone(_get_json("/requests", token="staff-token"))
+
+        mock_get.assert_called_once()
+        self.assertEqual(
+            mock_get.call_args.kwargs["headers"]["Authorization"],
+            "Bearer staff-token",
+        )
+        mock_logger.warning.assert_called_once()
+        self.assertIn("denied", mock_logger.warning.call_args.args[0])
 
 class TestUs07bSearchableQueue:
     """US07b: search and filter support requests on the dashboard."""

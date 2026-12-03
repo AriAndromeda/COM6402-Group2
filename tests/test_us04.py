@@ -681,60 +681,10 @@ class TestDeleteRequests:
 
         assert response.status_code == 404
 
+
 # ======================================================================
 # Environment configuration
 # ======================================================================
-
-class TestDeleteRequests:
-    """Regression tests for deleting support requests."""
-
-    def test_delete_existing_returns_204(self, client: FlaskClient, staff_headers: dict[str, str]):
-        response = client.post(
-            "/api/requests",
-            json={
-                "description": "To delete",
-                "category": "welfare",
-                "area": "Bolton"
-            }
-        )
-        assert response.status_code == 201
-        request_id = response.json["id"]
-
-        response = client.delete(
-            f"/api/requests/{request_id}",
-            headers=staff_headers
-        )
-
-        assert response.status_code == 204
-
-    def test_delete_removes_from_database(self, client: FlaskClient, staff_headers: dict[str, str]):
-        response = client.post(
-            "/api/requests",
-            json={
-                "description": "Gone soon",
-                "category": "cooling",
-                "area": "Manchester"
-            }
-        )
-        assert response.status_code == 201
-        request_id = response.json["id"]
-
-        response = client.delete(
-            f"/api/requests/{request_id}",
-            headers=staff_headers
-        )
-        assert response.status_code == 204
-
-        result = client.get(f"/api/requests/{request_id}", headers=staff_headers)
-        assert result.status_code == 404
-
-    def test_delete_nonexistent_returns_404(self, client: FlaskClient, staff_headers: dict[str, str]):
-        response = client.delete(
-            "/api/requests/9999",
-            headers=staff_headers
-        )
-
-        assert response.status_code == 404
 
 class TestPortEnvironmentVariable:
     """Tests for selecting the Flask port from the PORT variable."""
