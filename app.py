@@ -29,13 +29,13 @@ import json
 import logging
 import os
 import secrets
+import unicodedata
 from datetime import datetime, timezone
 from functools import wraps
 
 from flask import Flask, g, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import case, inspect, literal, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import case, inspect, literal, literal_column, or_, update
 from sqlalchemy.types import String, TypeDecorator
 
 from llm_adapter import get_adapter
@@ -210,6 +210,9 @@ class SupportRequest(db.Model):
     created_at = db.Column(RequestTimestamp(), nullable=False)
     updated_at = db.Column(db.DateTime, nullable=False)
     first_started_at = db.Column(RequestTimestamp(utc_aware=True), nullable=True)
+    requester_name = db.Column(db.Text, nullable=True)
+    merged_into_id = db.Column(db.Integer, db.ForeignKey("support_request.id"), nullable=True, index=True)
+    original_at_merge = db.Column(db.Text, nullable=True)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -270,6 +273,7 @@ class Booking(db.Model):
     booking_time = db.Column(db.String(20), nullable=False)
     spaces_required = db.Column(db.Integer, nullable=False)
     status = db.Column(db.String(20), nullable=False, default="confirmed")
+    cancellation_reason = db.Column(db.Text, nullable=True)
 
     def to_dict(self):
         return {
@@ -282,7 +286,27 @@ class Booking(db.Model):
             "status": self.status,
         }
 
-    # US06 - Staff identity and audit models
+
+class DuplicateFlag(db.Model):
+    __table_args__ = (
+        db.UniqueConstraint("left_id", "right_id", name="uq_duplicate_request_pair"),
+        db.CheckConstraint("left_id < right_id", name="ck_duplicate_request_pair_order"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    left_id = db.Column(db.Integer, db.ForeignKey("support_request.id"), nullable=False)
+    right_id = db.Column(db.Integer, db.ForeignKey("support_request.id"), nullable=False, index=True)
+    justification = db.Column(db.String(200), nullable=False)
+    decision = db.Column(db.String(20), nullable=False, default="pending", index=True)
+    reason = db.Column(db.Text, nullable=True)
+    canonical_id = db.Column(db.Integer, db.ForeignKey("support_request.id"), nullable=True)
+    created_at = db.Column(RequestTimestamp(utc_aware=True), nullable=False,
+                           default=lambda: datetime.now(timezone.utc))
+    decided_at = db.Column(RequestTimestamp(utc_aware=True), nullable=True)
+    decided_by_staff_id = db.Column(db.Integer, db.ForeignKey("staff_user.id"), nullable=True)
+
+
+# US06 - Staff identity and audit models
 class StaffUser(db.Model):
     """Store staff identities and their access roles."""
 
@@ -478,6 +502,9 @@ def _snapshot_booking(booking):
 
 def _persist_triage_draft(request_id, suggestion):
     """Store a generated suggestion as an isolated draft row."""
+    if not _lock_active_request(request_id):
+        db.session.rollback()
+        return None
     draft = TriageDraft(
         request_id=request_id,
         summary=suggestion.get("summary", ""),
@@ -516,6 +543,10 @@ def _close_triage_draft(draft, new_status):
         .where(
             TriageDraft.id == draft.id,
             TriageDraft.status == "pending_review",
+            ~db.select(SupportRequest.id).where(
+                SupportRequest.id == TriageDraft.request_id,
+                SupportRequest.merged_into_id.is_not(None),
+            ).exists(),
         )
         .values(
             status=new_status,
@@ -676,10 +707,344 @@ def _serialize_request(record):
     )
 
 
+DUPLICATE_JUSTIFICATION = "Same normalised requester name, area and request category."
+
+
+def _normalise_match(value):
+    return " ".join(unicodedata.normalize("NFC", value or "").casefold().split())
+
+
+def _duplicate_key(record):
+    return (
+        _normalise_match(decrypt_field(record.requester_name)),
+        _normalise_match(record.area),
+        _normalise_match(record.category),
+    )
+
+
+def _matchable(key):
+    name, area, category = key
+    return (
+        bool(category) and name != "[encrypted]"
+        and any(char.isalnum() for char in name) and any(char.isalnum() for char in area)
+    )
+
+
+def _flag_duplicates(record):
+    key = _duplicate_key(record)
+    if not _matchable(key):
+        return
+    candidates = db.session.scalars(
+        db.select(SupportRequest).where(
+            SupportRequest.id != record.id, SupportRequest.merged_into_id.is_(None),
+            SupportRequest.requester_name.is_not(None), SupportRequest.category == record.category,
+        )
+    ).all()
+    for candidate in candidates:
+        if _duplicate_key(candidate) != key:
+            continue
+        left_id, right_id = sorted((record.id, candidate.id))
+        existing = db.session.scalar(
+            db.select(DuplicateFlag.id).where(
+                DuplicateFlag.left_id == left_id, DuplicateFlag.right_id == right_id
+            )
+        )
+        if existing is None:
+            db.session.add(DuplicateFlag(
+                left_id=left_id, right_id=right_id, justification=DUPLICATE_JUSTIFICATION,
+            ))
+
+
+def _lock_active_request(request_id):
+    """Acquire SQLite's write lock and verify the request is still active."""
+    return db.session.execute(
+        update(SupportRequest).where(
+            SupportRequest.id == request_id, SupportRequest.merged_into_id.is_(None)
+        ).values(merged_into_id=SupportRequest.merged_into_id)
+        .execution_options(synchronize_session=False)
+    ).rowcount == 1
+
+
+def _duplicate_error(message, status=409):
+    db.session.rollback()
+    return jsonify({"error": message}), status
+
+
+def _duplicate_audit(action, resource_type, resource_id):
+    db.session.add(AuditLog(
+        action=action, resource_type=resource_type, resource_id=resource_id,
+        staff_user_id=g.current_staff.id,
+    ))
+
+
+def _rollback_duplicate_errors(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except Exception:
+            db.session.rollback()
+            raise
+    return wrapped
+
+
+def _request_group(root):
+    return [root, *db.session.scalars(
+        db.select(SupportRequest).where(SupportRequest.merged_into_id == root.id)
+        .order_by(SupportRequest.id)
+    ).all()]
+
+
+def _private_request_fields(record):
+    return {
+        **record.to_dict(include_first_started_at=True),
+        "requester_name": decrypt_field(record.requester_name),
+    }
+
+
+def _original_request_fields(record):
+    if record.original_at_merge is None:
+        return None
+    try:
+        return json.loads(decrypt_field(record.original_at_merge))
+    except (ValueError, TypeError):
+        return None
+
+
+def _private_request_history(group):
+    ids = [row.id for row in group]
+    bookings = {request_id: [] for request_id in ids}
+    drafts = {request_id: [] for request_id in ids}
+    for booking in db.session.scalars(
+        db.select(Booking).where(Booking.request_id.in_(ids)).order_by(Booking.id)
+    ):
+        bookings[booking.request_id].append({
+            **booking.to_dict(), "cancellation_reason": decrypt_field(booking.cancellation_reason),
+        })
+    for draft in db.session.scalars(
+        db.select(TriageDraft).where(TriageDraft.request_id.in_(ids)).order_by(TriageDraft.id)
+    ):
+        drafts[draft.request_id].append(draft.to_dict())
+    return [{
+        **_private_request_fields(row),
+        "original_at_merge": _original_request_fields(row),
+        "bookings": bookings[row.id], "triage_drafts": drafts[row.id],
+    } for row in group]
+
+
+def _matching_roots(flag):
+    left = db.session.get(SupportRequest, flag.left_id)
+    right = db.session.get(SupportRequest, flag.right_id)
+    if not left or not right or left.merged_into_id is not None or right.merged_into_id is not None:
+        return None
+    key = _duplicate_key(left)
+    return (left, right) if _matchable(key) and key == _duplicate_key(right) else None
+
+
+def _review_snapshot(roots):
+    histories = [_private_request_history(_request_group(root)) for root in roots]
+    token = hashlib.sha256(json.dumps(histories, sort_keys=True).encode()).hexdigest()
+    return [dict(root, originals=originals) for root, *originals in histories], token
+
+
+def _flag_payload(flag):
+    return {
+        "id": flag.id, "request_ids": [flag.left_id, flag.right_id],
+        "justification": flag.justification,
+        "matched_fields": ["requester_name", "area", "category"],
+        "decision": flag.decision, "reason": decrypt_field(flag.reason),
+        "canonical_id": flag.canonical_id, "created_at": flag.created_at.isoformat(),
+        "decided_at": flag.decided_at.isoformat() if flag.decided_at else None,
+        "decided_by_staff_id": flag.decided_by_staff_id,
+    }
+
+
+def _private_json(data):
+    response = jsonify(data)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/duplicate-flags")
+@require_staff("staff", "supervisor")
+def list_duplicate_flags():
+    flags = db.session.scalars(
+        db.select(DuplicateFlag).where(DuplicateFlag.decision == "pending").order_by(DuplicateFlag.id)
+    )
+    reviews = []
+    for flag in flags:
+        roots = _matching_roots(flag)
+        if roots:
+            requests_data, token = _review_snapshot(roots)
+            reviews.append({**_flag_payload(flag), "requests": requests_data, "review_token": token})
+    return _private_json(reviews)
+
+
+@app.get("/api/duplicate-flags/<int:flag_id>")
+@require_staff("staff", "supervisor")
+def get_duplicate_flag(flag_id):
+    flag = db.session.get(DuplicateFlag, flag_id)
+    if flag is None:
+        return jsonify({"error": "Duplicate flag not found"}), 404
+    return _private_json(_flag_payload(flag))
+
+
+def _merge_request_groups(flag, source, target):
+    source_ids = [row.id for row in _request_group(source)]
+    target_ids = [row.id for row in _request_group(target)]
+    rejected = db.session.scalar(db.select(DuplicateFlag.id).where(
+        DuplicateFlag.decision == "rejected",
+        or_(
+            DuplicateFlag.left_id.in_(source_ids) & DuplicateFlag.right_id.in_(target_ids),
+            DuplicateFlag.left_id.in_(target_ids) & DuplicateFlag.right_id.in_(source_ids),
+        ),
+    ).limit(1))
+    if rejected is not None:
+        return False
+    if target.original_at_merge is None:
+        # The canonical request is still editable. Keep its pre-merge fields as well.
+        target.original_at_merge = encrypt_field(json.dumps(_private_request_fields(target)))
+    db.session.execute(update(SupportRequest).where(SupportRequest.id.in_(source_ids))
+                       .values(merged_into_id=target.id))
+    db.session.execute(update(DuplicateFlag).where(
+        DuplicateFlag.id != flag.id, DuplicateFlag.decision == "pending",
+        or_(DuplicateFlag.left_id.in_(source_ids), DuplicateFlag.right_id.in_(source_ids)),
+    ).values(decision="superseded"))
+    return True
+
+
+def _private_text(value, limit):
+    if isinstance(value, str):
+        value = value.strip()
+        if 1 <= len(value) <= limit and all(unicodedata.category(char) != "Cs" for char in value):
+            return value
+    return None
+
+
+def _valid_requester_name(value):
+    name = _private_text(value, 120)
+    if name and any(char.isalnum() for char in name) and not any(
+        unicodedata.category(char) == "Cc" for char in name
+    ):
+        return name
+    return None
+
+
+@app.post("/api/duplicate-flags/<int:flag_id>/<any(accept,reject):action>")
+@require_staff("staff", "supervisor")
+@_rollback_duplicate_errors
+def decide_duplicate_flag(flag_id, action):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Send a JSON object"}), 400
+    # Acquire the writer before reading either the flag or its request groups.
+    db.session.execute(update(DuplicateFlag).where(DuplicateFlag.id == flag_id)
+                       .values(decision=DuplicateFlag.decision))
+    flag = db.session.get(DuplicateFlag, flag_id)
+    if flag is None:
+        return _duplicate_error("Duplicate flag not found", 404)
+    if flag.decision != "pending":
+        return _duplicate_error("Duplicate flag has already been resolved")
+    roots = _matching_roots(flag)
+    if not roots:
+        return _duplicate_error("These requests no longer match")
+
+    if action == "reject":
+        reason = _private_text(data.get("reason"), 500)
+        if reason is None:
+            return _duplicate_error("Enter a rejection reason of 1 to 500 characters", 400)
+        flag.reason = encrypt_field(reason)
+        flag.decision = "rejected"
+    else:
+        canonical_id = data.get("canonical_id")
+        if type(canonical_id) is not int or canonical_id not in (flag.left_id, flag.right_id):
+            return _duplicate_error("Select one of the two requests to keep active", 400)
+        _, token = _review_snapshot(roots)
+        if data.get("review_token") != token:
+            return _duplicate_error("Request details changed. Review the latest comparison before merging")
+        target, source = roots if canonical_id == flag.left_id else roots[::-1]
+        if not _merge_request_groups(flag, source, target):
+            return _duplicate_error("A staff member previously rejected a match between these groups")
+        flag.canonical_id = target.id
+        flag.decision = "accepted"
+
+    flag.decided_at = datetime.now(timezone.utc)
+    flag.decided_by_staff_id = g.current_staff.id
+    _duplicate_audit(f"duplicate_{flag.decision}", "duplicate_flag", flag.id)
+    db.session.commit()
+    return _private_json(_flag_payload(flag))
+
+
+def _reserved_booking_ids(request_ids):
+    # seed_data.py inserts demo bookings without decrementing availability.
+    columns = {column["name"] for column in inspect(db.session.connection()).get_columns("booking")}
+    query = db.select(Booking.id).where(
+        Booking.request_id.in_(request_ids), Booking.status == "confirmed", Booking.spaces_required > 0,
+    )
+    if "seeded" in columns:
+        query = query.where(or_(literal_column("seeded").is_(None), literal_column("seeded") == 0))
+    return set(db.session.scalars(query))
+
+
+@app.get("/api/requests/<int:request_id>/duplicate-history")
+@require_staff("staff", "supervisor")
+def duplicate_history(request_id):
+    record = db.session.get(SupportRequest, request_id)
+    if record is None:
+        return jsonify({"error": "Request not found"}), 404
+    root = record if record.merged_into_id is None else db.session.get(SupportRequest, record.merged_into_id)
+    if root is None:
+        return jsonify({"error": "Canonical request not found"}), 404
+    history = _private_request_history(_request_group(root))
+    reserved = _reserved_booking_ids([row["id"] for row in history]) if len(history) > 1 else set()
+    for row in history:
+        for booking in row["bookings"]:
+            booking["can_release"] = len(reserved) > 1 and booking["id"] in reserved
+    return _private_json({
+        "canonical_id": root.id, "requests": history,
+        "can_release_booking": len(reserved) > 1,
+    })
+
+
+@app.post("/api/requests/<int:request_id>/duplicate-history/bookings/<int:booking_id>/cancel")
+@require_staff("staff", "supervisor")
+@_rollback_duplicate_errors
+def cancel_duplicate_booking(request_id, booking_id):
+    data = request.get_json(silent=True)
+    reason = _private_text(data.get("reason"), 500) if isinstance(data, dict) else None
+    if reason is None:
+        return jsonify({"error": "Enter a cancellation reason of 1 to 500 characters"}), 400
+    if not _lock_active_request(request_id):
+        return _duplicate_error("Select the active canonical request")
+    root = db.session.get(SupportRequest, request_id)
+    group = _request_group(root)
+    booking = db.session.get(Booking, booking_id)
+    group_ids = {row.id for row in group}
+    if len(group_ids) < 2 or booking is None or booking.request_id not in group_ids:
+        return _duplicate_error("Booking is not part of this merged request", 404)
+    reserved = _reserved_booking_ids(group_ids)
+    if booking.id not in reserved:
+        return _duplicate_error("Booking does not have a confirmed allocation")
+    if len(reserved) == 1:
+        return _duplicate_error("The last confirmed booking cannot be cancelled as redundant")
+    released = db.session.execute(update(CoolingCentre).where(
+        CoolingCentre.id == booking.centre_id,
+        CoolingCentre.spaces_available >= 0,
+        CoolingCentre.spaces_available + booking.spaces_required <= CoolingCentre.capacity,
+    ).values(spaces_available=CoolingCentre.spaces_available + booking.spaces_required))
+    if released.rowcount != 1:
+        return _duplicate_error("Centre capacity is inconsistent. No allocation was released")
+    booking.status = "cancelled"
+    booking.cancellation_reason = encrypt_field(reason)
+    _duplicate_audit("duplicate_booking_cancelled", "booking", booking.id)
+    db.session.commit()
+    return _private_json(booking.to_dict())
+
+
 # 4. READ: all requests, optionally filtered by a known field.
 @app.get("/api/requests")
 def list_requests():
-    query = db.select(SupportRequest)
+    query = db.select(SupportRequest).where(SupportRequest.merged_into_id.is_(None))
 
     # Example: GET /api/requests?status=new&area=Bolton
     for field in ("category", "area", "priority", "status"):
@@ -725,6 +1090,13 @@ def create_request():
         return jsonify({"error": "Send a JSON object"}), 400
     if "first_started_at" in data:
         return jsonify({"error": "Cannot set first_started_at"}), 400
+    if "merged_into_id" in data:
+        return jsonify({"error": "Cannot set merged_into_id"}), 400
+    requester_name = data.get("requester_name")
+    if requester_name is not None:
+        requester_name = _valid_requester_name(requester_name)
+        if requester_name is None:
+            return jsonify({"error": "requester_name must contain 1 to 120 characters, including a letter or number"}), 400
 
     # US04a: required fields must be present and non-empty.
     required = ("description", "category", "area")
@@ -789,9 +1161,17 @@ def create_request():
         area=sanitize_input(area_raw),
         priority=priority_clean,
         status=status_clean,
+        requester_name=encrypt_field(requester_name),
     )
     db.session.add(record)
-    db.session.commit()  # Save changes to SQLite.
+    try:
+        # The INSERT takes the writer lock before matching concurrent submissions.
+        db.session.flush()
+        _flag_duplicates(record)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
     return jsonify(_serialize_request(record)), 201
 
 
@@ -802,6 +1182,8 @@ def update_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Request not found"}), 404
+    if record.merged_into_id is not None:
+        return jsonify({"error": "Use the active canonical request"}), 409
 
     data = request.get_json(silent=True)
     allowed_fields = ("description", "category", "area", "priority", "status")
@@ -877,16 +1259,18 @@ def update_request(request_id):
     try:
         result = db.session.execute(
             update(SupportRequest)
-            .where(SupportRequest.id == request_id)
+            .where(SupportRequest.id == request_id, SupportRequest.merged_into_id.is_(None))
             .values(**cleaned_values)
             .execution_options(synchronize_session=False)
         )
         if result.rowcount == 0:
-            db.session.rollback()
-            return jsonify({"error": "Request not found"}), 404
+            return _duplicate_error("Request is no longer active")
+        if "area" in cleaned_values or "category" in cleaned_values:
+            db.session.refresh(record)
+            _flag_duplicates(record)
         db.session.add(audit)
         db.session.commit()
-    except SQLAlchemyError:
+    except Exception:
         db.session.rollback()
         raise
 
@@ -902,6 +1286,12 @@ def delete_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Request not found"}), 404
+    if not _lock_active_request(request_id):
+        return _duplicate_error("Merged originals are retained")
+    if db.session.scalar(db.select(DuplicateFlag.id).where(
+        or_(DuplicateFlag.left_id == request_id, DuplicateFlag.right_id == request_id)
+    ).limit(1)) is not None:
+        return _duplicate_error("Requests with duplicate review history are retained")
 
     # Preserve the request ID before deletion
     deleted_request_id = record.id
@@ -1049,6 +1439,8 @@ def create_booking():
     # A conditional UPDATE prevents competing requests from
     # reserving the same remaining spaces.
     try:
+        if not _lock_active_request(request_id):
+            return _duplicate_error("Use the active canonical request")
         result = db.session.execute(
             update(CoolingCentre)
             .where(
@@ -1161,6 +1553,8 @@ def triage_support_request(request_id):
     record = db.session.get(SupportRequest, request_id)
     if record is None:
         return jsonify({"error": "Support request not found"}), 404
+    if record.merged_into_id is not None:
+        return jsonify({"error": "Use the active canonical request"}), 409
 
     # Snapshot fields before triage so tests can prove nothing was applied.
     before = _snapshot_request(record)
@@ -1180,6 +1574,8 @@ def triage_support_request(request_id):
     }
     suggestion = generate_triage_draft(draft_input)
     draft_row = _persist_triage_draft(request_id, suggestion)
+    if draft_row is None:
+        return _duplicate_error("Use the active canonical request")
 
     # Re-load and confirm the persisted request/bookings are unchanged.
     db.session.refresh(record)
@@ -1283,6 +1679,8 @@ def _finalise_triage_draft(draft_id, new_status):
         return jsonify({"error": "Triage draft not found"}), 404
 
     record = db.session.get(SupportRequest, draft.request_id)
+    if record is not None and record.merged_into_id is not None:
+        return jsonify({"error": "Triage history for a merged original is read-only"}), 409
     before = _snapshot_request(record) if record is not None else None
     bookings_before = [
         _snapshot_booking(b)
@@ -1298,6 +1696,8 @@ def _finalise_triage_draft(draft_id, new_status):
 
     draft, changed = _close_triage_draft(draft, new_status)
     if changed is None:
+        if record is not None and record.merged_into_id is not None:
+            return jsonify({"error": "Triage history for a merged original is read-only"}), 409
         return jsonify({
             "error": (
                 f"Draft is already '{draft.status}' and cannot become "
@@ -1344,6 +1744,9 @@ def _finalise_triage_draft(draft_id, new_status):
 @require_supervisor
 def supervisor_purge():
     """Delete all support requests — supervisor only (US19 AC2/AC4)."""
+    db.session.execute(update(DuplicateFlag).where(db.false()).values(decision=DuplicateFlag.decision))
+    if db.session.scalar(db.select(DuplicateFlag.id).limit(1)) is not None:
+        return _duplicate_error("Requests with duplicate review history are retained")
     db.session.query(SupportRequest).delete()
     db.session.commit()
     return "", 204
@@ -1385,11 +1788,23 @@ def init_db():
         # Lock SQLite before checking the schema so concurrent upgrades serialize.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
         db.metadata.create_all(connection)
-        columns = inspect(connection).get_columns("support_request")
-        if not any(column["name"] == "first_started_at" for column in columns):
-            connection.exec_driver_sql(
-                "ALTER TABLE support_request ADD COLUMN first_started_at VARCHAR(32)"
-            )
+        additions = {
+            "support_request": {
+                "first_started_at": "VARCHAR(32)",
+                "requester_name": "TEXT",
+                "merged_into_id": "INTEGER REFERENCES support_request (id)",
+                "original_at_merge": "TEXT",
+            },
+            "booking": {"cancellation_reason": "TEXT"},
+        }
+        for table, fields in additions.items():
+            columns = {column["name"] for column in inspect(connection).get_columns(table)}
+            for name, definition in fields.items():
+                if name not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_support_request_merged_into_id ON support_request (merged_into_id)"
+        )
 
 
 @app.cli.command("init-db")

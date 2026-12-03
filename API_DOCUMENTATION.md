@@ -450,3 +450,47 @@ area at dashboard read time, and includes all valid retained history. It does
 not model current staffing, queue size, or changes in demand. Recent rollout,
 reopened legacy requests, and changes in service patterns can affect how
 representative the estimate is.
+
+## 14. US11 duplicate detection and review
+
+`POST /api/requests` accepts an optional `requester_name` string of 1–120
+characters after trimming, with at least one letter or number and no control
+characters. Omission and JSON `null` keep the request eligible
+for ordinary intake without generating name-based matches. Names never appear
+in the public request responses. A potential match requires the same
+normalised name, area and category. Normalisation applies Unicode canonical
+normalisation, case folding, and whitespace collapsing, preserving punctuation
+and literal entity text. A match requires staff review before any merge.
+
+The following endpoints require the existing staff or supervisor Bearer token.
+Successful responses containing review data use `Cache-Control: no-store`.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/duplicate-flags` | List pending, currently valid flags with justification, compared submissions, and a review token. |
+| `GET /api/duplicate-flags/{id}` | Read a flag and its decision, including the reason and staff ID when recorded. |
+| `POST /api/duplicate-flags/{id}/accept` | Accept with `canonical_id` and the comparison's `review_token`. The canonical request retains its operational status and priority. |
+| `POST /api/duplicate-flags/{id}/reject` | Keep both requests separate with a required `reason` of 1–500 characters after trimming. |
+| `GET /api/requests/{id}/duplicate-history` | Read the active request and original submissions, bookings and triage drafts, from either request ID. |
+| `POST /api/requests/{canonical_id}/duplicate-history/bookings/{booking_id}/cancel` | Cancel a specific redundant confirmed booking with a required `reason` of 1–500 characters. |
+
+A stale review, a conflicting decision, or an attempt to change a merged source
+returns HTTP 409. The request list excludes merged sources, but an existing
+request detail URL can still retrieve the original public-shaped submission.
+Staff history shows the original data, including conflicting priorities and
+statuses. It retains the canonical request fields from before its first merge
+even after later edits. Merging keeps each booking and draft attached to its original request
+and leaves centre capacity unchanged. Archived triage drafts remain readable.
+Explicit cancellation retains the booking and restores its reserved spaces once.
+Seeded demo bookings do not count as reservations. The last confirmed reservation
+in a merged group is protected by this workflow. Staff decisions and cancellations produce
+US06 audit entries. Requests with duplicate review history are protected from
+ordinary deletion and supervisor bulk purge.
+
+The standard Flask startup and `python -m flask --app app init-db` apply a
+transactional, repeatable SQLite upgrade. It adds nullable request and booking
+fields and the duplicate-flag table without backfilling names or changing
+existing records. In deployments with `HEATSHIELD_ENCRYPTION_KEY`, names,
+pre-merge snapshots and decision reasons use the existing Fernet helpers. Use fictional data in local
+development without encryption. The staff dashboard exposes the workflow under
+**Review potential duplicates**.
