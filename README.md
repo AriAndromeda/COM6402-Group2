@@ -189,11 +189,22 @@ Tests use an in-memory SQLite database for the Flask side and mocked HTTP respon
 
 ## Notes
 
-- **Authentication** – US06 provides Bearer-token authentication and role-based access control for protected Flask API write operations. The Django dashboard itself does not yet enforce user authentication. Dashboard access controls must be implemented before deployment.
+- **Authentication** – Protected Flask API operations require US06 staff Bearer tokens. Django dashboard access requires membership in the `Heat Shield Staff` group.
 - **Data persistence** – Both services use SQLite databases (`heatshield.db` for Flask, `db.sqlite3` for Django). These are ignored in `.gitignore`.
 - **Port fallback** – If port 5000 is occupied by another application, `start.sh` automatically starts Flask on port 5001 and updates the Django API URL accordingly.
 - **Security (US19)** – All user inputs are HTML-sanitised to prevent XSS attacks. Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
 
+
+## US24 – Public Account Creation
+
+After running `python manage.py migrate`, visit `/accounts/register/` to create
+a public account, then sign in at `/accounts/login/`. The account page at
+`/accounts/` includes a Sign out button. Django validates the username and
+password and stores a password hash. Public registration grants no staff or
+admin permissions. Staff continue to sign in at `/login/`.
+
+Run `python -m pytest tests/test_us24.py tests/test_us07c.py` to verify
+public authentication and staff access controls.
 
 ## US06 – Staff Authentication and Access Control
 
