@@ -1,8 +1,24 @@
 """US08c – Staff review, edit, approve or reject of AI triage drafts."""
 
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier
 
-from app import AuditLog, Booking, CoolingCentre, SupportRequest, TriageDraft, db
+import pytest
+from sqlalchemy import event, text
+
+from app import (
+    AuditLog,
+    Booking,
+    CoolingCentre,
+    StaffUser,
+    SupportRequest,
+    TriageDraft,
+    app,
+    db,
+    ensure_triage_draft_us08c_columns,
+)
 
 
 def _create_request(
@@ -402,3 +418,206 @@ class TestApproveAndReject:
         db.session.refresh(row)
         assert row.category == "cooling"
         assert row.priority == "high"
+
+
+@pytest.fixture
+def us08c_file_db(tmp_path):
+    """File SQLite DB so concurrent approve/reject tests share one database."""
+    database_path = tmp_path / "us08c_test.db"
+    app.config.update(
+        TESTING=True,
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{database_path.as_posix()}",
+    )
+    engines = db._app_engines.setdefault(app, {})
+    for engine in list(engines.values()):
+        engine.dispose()
+    engines.clear()
+    engines[None] = db._make_engine(
+        None,
+        {
+            "url": app.config["SQLALCHEMY_DATABASE_URI"],
+            "connect_args": {"timeout": 10},
+        },
+        app,
+    )
+    token = "us08c-concurrency-test-token"
+    with app.app_context():
+        db.create_all()
+        db.session.add(
+            StaffUser(
+                username="us08c_concurrency_staff",
+                role="staff",
+                token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                is_active=True,
+            )
+        )
+        db.session.commit()
+        yield app.test_client(), token
+        db.session.remove()
+        db.drop_all()
+
+
+def test_concurrent_approve_and_reject_only_one_wins(us08c_file_db):
+    """Competing approve/reject must not both succeed (atomic decision)."""
+    client, token = us08c_file_db
+    headers = {"Authorization": f"Bearer {token}"}
+
+    request_resp = client.post(
+        "/api/requests",
+        json={
+            "description": "Concurrent draft decision case",
+            "category": "cooling",
+            "area": "Bolton",
+        },
+    )
+    assert request_resp.status_code == 201
+    request_id = request_resp.get_json()["id"]
+
+    triage = client.post(
+        f"/api/requests/{request_id}/triage",
+        headers=headers,
+    )
+    assert triage.status_code == 200
+    draft_id = triage.get_json()["draft_id"]
+
+    barrier = Barrier(2, timeout=10)
+
+    def synchronise_draft_load(target, context):
+        if target.id == draft_id:
+            barrier.wait()
+
+    event.listen(TriageDraft, "load", synchronise_draft_load)
+
+    def decide(path):
+        with app.test_client() as thread_client:
+            return thread_client.post(
+                f"/api/triage-drafts/{draft_id}/{path}",
+                headers=headers,
+            ).status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(decide, ["approve", "reject"]))
+    finally:
+        event.remove(TriageDraft, "load", synchronise_draft_load)
+
+    assert sorted(results) == [200, 409]
+
+    with app.app_context():
+        draft = db.session.get(TriageDraft, draft_id)
+        assert draft is not None
+        assert draft.status in ("approved", "rejected")
+        assert draft.status != "pending_review"
+        audits = db.session.scalars(
+            db.select(AuditLog).where(
+                AuditLog.resource_type == "triage_draft",
+                AuditLog.resource_id == draft_id,
+                AuditLog.action.in_(("triage_approve", "triage_rejected")),
+            )
+        ).all()
+        assert len(audits) == 1
+        if draft.status == "approved":
+            assert draft.applied is True
+            assert audits[0].action == "triage_approve"
+        else:
+            assert draft.applied is False
+            assert audits[0].action == "triage_rejected"
+
+
+def test_approve_persists_draft_and_audit_together(client, staff_headers):
+    """Approve must leave draft + audit durable after one successful response."""
+    row = _create_request(category="cooling", priority="low")
+    draft_id = _triage(client, staff_headers, row.id)["draft_id"]
+
+    resp = client.post(
+        f"/api/triage-drafts/{draft_id}/approve",
+        headers=staff_headers,
+        json={"decision_note": "Single transaction check"},
+    )
+    assert resp.status_code == 200
+
+    draft = db.session.get(TriageDraft, draft_id)
+    audits = db.session.scalars(
+        db.select(AuditLog).where(
+            AuditLog.resource_type == "triage_draft",
+            AuditLog.resource_id == draft_id,
+            AuditLog.action == "triage_approve",
+        )
+    ).all()
+    assert draft.status == "approved"
+    assert draft.applied is True
+    assert draft.decision_note == "Single transaction check"
+    assert len(audits) == 1
+
+
+def test_ensure_triage_draft_us08c_columns_upgrades_legacy_table(tmp_path):
+    """Existing US08b triage_draft tables gain US08c columns without recreate."""
+    database_path = tmp_path / "legacy_us08b.db"
+    app.config.update(
+        TESTING=True,
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{database_path.as_posix()}",
+    )
+    engines = db._app_engines.setdefault(app, {})
+    for engine in list(engines.values()):
+        engine.dispose()
+    engines.clear()
+    engines[None] = db._make_engine(
+        None,
+        {
+            "url": app.config["SQLALCHEMY_DATABASE_URI"],
+            "connect_args": {"timeout": 10},
+        },
+        app,
+    )
+
+    with app.app_context():
+        db.session.execute(text(
+            """
+            CREATE TABLE triage_draft (
+                id INTEGER PRIMARY KEY,
+                request_id INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                category VARCHAR(50) NOT NULL,
+                priority VARCHAR(20) NOT NULL,
+                rationale TEXT NOT NULL,
+                support_option TEXT NOT NULL,
+                incomplete BOOLEAN NOT NULL DEFAULT 0,
+                missing_fields_json TEXT NOT NULL DEFAULT '[]',
+                status VARCHAR(20) NOT NULL DEFAULT 'pending_review',
+                applied BOOLEAN NOT NULL DEFAULT 0,
+                provider VARCHAR(40),
+                mode VARCHAR(20),
+                model VARCHAR(80),
+                simulated BOOLEAN NOT NULL DEFAULT 1,
+                is_live BOOLEAN NOT NULL DEFAULT 0,
+                generation_path VARCHAR(60),
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        ))
+        db.session.commit()
+
+        before = {
+            row[1]
+            for row in db.session.execute(text("PRAGMA table_info(triage_draft)")).all()
+        }
+        assert "decided_by_staff_id" not in before
+        assert "decision_note" not in before
+
+        ensure_triage_draft_us08c_columns()
+        ensure_triage_draft_us08c_columns()  # idempotent
+
+        after = {
+            row[1]
+            for row in db.session.execute(text("PRAGMA table_info(triage_draft)")).all()
+        }
+        assert {
+            "last_edited_by_staff_id",
+            "decided_by_staff_id",
+            "decided_at",
+            "decision_note",
+        }.issubset(after)
+
+        db.session.remove()
+        db.drop_all()

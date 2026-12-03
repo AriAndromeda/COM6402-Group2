@@ -516,7 +516,9 @@ def _persist_triage_draft(request_id, suggestion):
     return draft
 
 
-def _close_triage_draft(draft, new_status, *, staff_id=None, decision_note=None):
+def _close_triage_draft(
+    draft, new_status, *, staff_id=None, decision_note=None, commit=True
+):
     """Mark a draft rejected/abandoned without touching live records.
 
     Uses a conditional UPDATE so only one concurrent close can win when two
@@ -550,7 +552,10 @@ def _close_triage_draft(draft, new_status, *, staff_id=None, decision_note=None)
         db.session.refresh(draft)
         return draft, None
 
-    db.session.commit()
+    if commit:
+        db.session.commit()
+    else:
+        db.session.flush()
     db.session.refresh(draft)
     return draft, True
 
@@ -567,6 +572,28 @@ def _record_triage_decision(staff_id, action, draft_id, *, commit=True):
     if commit:
         db.session.commit()
     return audit
+
+
+def ensure_triage_draft_us08c_columns():
+    """Add US08c decision columns when upgrading an existing triage_draft table.
+
+    Safe to call repeatedly. New databases already get these columns from
+    ``db.create_all()`` via the TriageDraft model.
+    """
+    column_defs = (
+        "ADD COLUMN last_edited_by_staff_id INTEGER",
+        "ADD COLUMN decided_by_staff_id INTEGER",
+        "ADD COLUMN decided_at DATETIME",
+        "ADD COLUMN decision_note TEXT",
+    )
+    for column_def in column_defs:
+        try:
+            db.session.execute(
+                db.text(f"ALTER TABLE triage_draft {column_def}")
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
 
 
 # US06 - Staff authentication and authorisation
@@ -1419,26 +1446,6 @@ def approve_triage_draft(draft_id):
     draft = db.session.get(TriageDraft, draft_id)
     if draft is None:
         return jsonify({"error": "Triage draft not found"}), 404
-    if draft.status != "pending_review" or draft.applied:
-        return jsonify({
-            "error": (
-                f"Draft is already '{draft.status}' and cannot be approved"
-            ),
-            "draft": draft.to_dict(),
-            "applied": bool(draft.applied),
-        }), 409
-    if draft.incomplete:
-        return jsonify({
-            "error": (
-                "Incomplete drafts cannot be approved; edit or reject them"
-            ),
-            "draft": draft.to_dict(),
-            "applied": False,
-        }), 400
-
-    record = db.session.get(SupportRequest, draft.request_id)
-    if record is None:
-        return jsonify({"error": "Support request not found"}), 404
 
     data = request.get_json(silent=True)
     decision_note = None
@@ -1448,6 +1455,10 @@ def approve_triage_draft(draft_id):
             return jsonify({"error": "decision_note must be a string"}), 400
         decision_note = note.strip() if isinstance(note, str) else None
 
+    record = db.session.get(SupportRequest, draft.request_id)
+    if record is None:
+        return jsonify({"error": "Support request not found"}), 404
+
     bookings_before = [
         _snapshot_booking(b)
         for b in db.session.scalars(
@@ -1456,20 +1467,53 @@ def approve_triage_draft(draft_id):
     ]
 
     now = datetime.now(timezone.utc)
+    values = {
+        "status": "approved",
+        "applied": True,
+        "decided_by_staff_id": g.current_staff.id,
+        "decided_at": now,
+        "updated_at": now,
+    }
+    if decision_note is not None:
+        values["decision_note"] = decision_note
+
+    # Claim the pending complete draft atomically, then apply + audit together.
+    result = db.session.execute(
+        update(TriageDraft)
+        .where(
+            TriageDraft.id == draft.id,
+            TriageDraft.status == "pending_review",
+            TriageDraft.incomplete.is_(False),
+        )
+        .values(**values)
+    )
+    if result.rowcount != 1:
+        db.session.rollback()
+        db.session.refresh(draft)
+        if draft.incomplete and draft.status == "pending_review":
+            return jsonify({
+                "error": (
+                    "Incomplete drafts cannot be approved; edit or reject them"
+                ),
+                "draft": draft.to_dict(),
+                "applied": False,
+            }), 400
+        return jsonify({
+            "error": (
+                f"Draft is already '{draft.status}' and cannot be approved"
+            ),
+            "draft": draft.to_dict(),
+            "applied": bool(draft.applied),
+        }), 409
+
+    db.session.refresh(draft)
     record.category = draft.category
     record.priority = draft.priority
     record.updated_at = now
-    draft.status = "approved"
-    draft.applied = True
-    draft.decided_by_staff_id = g.current_staff.id
-    draft.decided_at = now
-    draft.updated_at = now
-    if decision_note is not None:
-        draft.decision_note = decision_note
-    db.session.commit()
     audit = _record_triage_decision(
-        g.current_staff.id, "triage_approve", draft.id
+        g.current_staff.id, "triage_approve", draft.id, commit=False
     )
+    db.session.commit()
 
     db.session.refresh(record)
     db.session.refresh(draft)
@@ -1541,6 +1585,7 @@ def _finalise_triage_draft(draft_id, new_status):
         new_status,
         staff_id=g.current_staff.id,
         decision_note=decision_note,
+        commit=False,
     )
     if changed is None:
         return jsonify({
@@ -1555,8 +1600,13 @@ def _finalise_triage_draft(draft_id, new_status):
     audit = None
     if changed:
         audit = _record_triage_decision(
-            g.current_staff.id, f"triage_{new_status}", draft.id
+            g.current_staff.id,
+            f"triage_{new_status}",
+            draft.id,
+            commit=False,
         )
+    db.session.commit()
+    db.session.refresh(draft)
 
     if record is not None:
         db.session.refresh(record)
@@ -1634,7 +1684,7 @@ def get_port():
 
 
 def init_db():
-    """Create missing tables and upgrade existing support requests in place."""
+    """Create missing tables and upgrade existing schemas in place."""
     with db.engine.begin() as connection:
         # Lock SQLite before checking the schema so concurrent upgrades serialize.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -1644,6 +1694,23 @@ def init_db():
             connection.exec_driver_sql(
                 "ALTER TABLE support_request ADD COLUMN first_started_at VARCHAR(32)"
             )
+        # US08c: upgrade existing triage_draft tables from US08b-only schemas.
+        table_names = inspect(connection).get_table_names()
+        if "triage_draft" in table_names:
+            draft_columns = {
+                column["name"]
+                for column in inspect(connection).get_columns("triage_draft")
+            }
+            for name, sql_type in (
+                ("last_edited_by_staff_id", "INTEGER"),
+                ("decided_by_staff_id", "INTEGER"),
+                ("decided_at", "DATETIME"),
+                ("decision_note", "TEXT"),
+            ):
+                if name not in draft_columns:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE triage_draft ADD COLUMN {name} {sql_type}"
+                    )
 
 
 @app.cli.command("init-db")
