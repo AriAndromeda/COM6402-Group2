@@ -79,8 +79,8 @@ def log_security_event(event_type, details="", ip_address=None):
 def sanitize_input(value):
     """Sanitise user input for XSS/injection prevention (US19 AC1).
 
-    Returns a cleaned copy; does NOT HTML-escape — that happens at output time
-    via contextual encoding in model ``to_dict()``, avoiding double-encoding.
+    Returns a cleaned copy (trim). Does not HTML-escape: JSON APIs return
+    plain text, and the Django dashboard escapes once at template render.
     """
     if isinstance(value, str):
         return value.strip()
@@ -88,14 +88,12 @@ def sanitize_input(value):
 
 
 def encode_for_output(value):
-    """Contextual HTML-encoding for safe display (US19 AC1).
+    """Pass-through for API JSON fields (US19 AC1 / Sprint 2 hardening).
 
-    Applied at output time so the original data is preserved in storage and
-    only encoded when rendered — prevents double-encoding and preserves
-    legitimate characters such as parentheses, quotes, and angle brackets.
+    Previously HTML-escaped here, which double-encoded with Django autoescape
+    and broke display/search for characters like ``&`` and ``'``. JSON clients
+    receive raw Unicode; HTML views must escape at render time.
     """
-    if isinstance(value, str):
-        return html.escape(value)
     return value
 
 
@@ -185,7 +183,8 @@ class SupportRequest(db.Model):
 
     def to_dict(self):
         """Turn a database object into JSON-friendly data."""
-        # Decrypt first (if encryption is enabled), then encode for safe display.
+        # Decrypt first (if encryption is enabled). HTML escaping is not
+        # applied here — Django templates escape on render.
         raw_description = decrypt_field(self.description)
         return {
             "id": self.id,
