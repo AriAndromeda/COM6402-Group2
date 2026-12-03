@@ -988,3 +988,150 @@ def test_supervisor_can_update_request(client):
 
     assert audit is not None
     assert audit.timestamp is not None
+
+
+# ---------------------------------------------------------------------------
+# AI triage decisions (US08c paths) — staff auth + audit trail
+# ---------------------------------------------------------------------------
+
+
+def _create_pending_triage_draft(client, staff_headers):
+    """Create a support request and a pending AI triage draft for review."""
+    response = client.post("/api/requests", json={
+        "description": (
+            "Elderly resident in Bolton needs cooling support during the heatwave"
+        ),
+        "category": "cooling",
+        "area": "Bolton",
+        "priority": "medium",
+    })
+    assert response.status_code == 201
+    request_id = response.json["id"]
+
+    triage = client.post(
+        f"/api/requests/{request_id}/triage",
+        headers=staff_headers,
+    )
+    assert triage.status_code == 200
+    body = triage.get_json()
+    assert body["draft_id"] is not None
+    return request_id, body["draft_id"]
+
+
+def test_unauthenticated_user_cannot_approve_ai_triage(client, staff_headers):
+    """AI recommendations must not be approved without staff authentication."""
+    _, draft_id = _create_pending_triage_draft(client, staff_headers)
+
+    response = client.post(f"/api/triage-drafts/{draft_id}/approve")
+    assert response.status_code == 401
+
+
+def test_unauthenticated_user_cannot_reject_ai_triage(client, staff_headers):
+    """AI recommendations must not be rejected without staff authentication."""
+    _, draft_id = _create_pending_triage_draft(client, staff_headers)
+
+    response = client.post(f"/api/triage-drafts/{draft_id}/reject")
+    assert response.status_code == 401
+
+
+def test_viewer_role_cannot_approve_ai_triage(client, staff_headers):
+    """Non-staff roles must not approve AI triage recommendations."""
+    _, draft_id = _create_pending_triage_draft(client, staff_headers)
+    token = "us06-viewer-ai-approve-token"
+    viewer = StaffUser(
+        username="us06_viewer_ai_approve",
+        role="viewer",
+        token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        is_active=True,
+    )
+    db.session.add(viewer)
+    db.session.commit()
+
+    response = client.post(
+        f"/api/triage-drafts/{draft_id}/approve",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 403
+
+
+def test_successful_ai_approve_creates_audit_record(client, staff_headers):
+    """Approving an AI triage draft must audit staff identity, action, and time."""
+    token = "us06-ai-approve-audit-token"
+    staff = StaffUser(
+        username="ai_approve_audit_staff",
+        role="staff",
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        is_active=True,
+    )
+    db.session.add(staff)
+    db.session.commit()
+    staff_id = staff.id
+    headers = {"Authorization": f"Bearer {token}"}
+
+    _, draft_id = _create_pending_triage_draft(client, headers)
+
+    response = client.post(
+        f"/api/triage-drafts/{draft_id}/approve",
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json["applied"] is True
+    assert response.json["audit"]["action"] == "triage_approve"
+    assert response.json["audit"]["staff_user_id"] == staff_id
+
+    audit_records = db.session.scalars(
+        db.select(AuditLog).where(
+            AuditLog.resource_type == "triage_draft",
+            AuditLog.resource_id == draft_id,
+            AuditLog.action == "triage_approve",
+        )
+    ).all()
+    assert len(audit_records) == 1
+    audit = audit_records[0]
+    assert audit.staff_user_id == staff_id
+    assert audit.action == "triage_approve"
+    assert audit.resource_type == "triage_draft"
+    assert audit.resource_id == draft_id
+    assert audit.timestamp is not None
+
+
+def test_successful_ai_reject_creates_audit_record(client, staff_headers):
+    """Rejecting an AI triage draft must audit staff identity, action, and time."""
+    token = "us06-ai-reject-audit-token"
+    staff = StaffUser(
+        username="ai_reject_audit_staff",
+        role="staff",
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        is_active=True,
+    )
+    db.session.add(staff)
+    db.session.commit()
+    staff_id = staff.id
+    headers = {"Authorization": f"Bearer {token}"}
+
+    _, draft_id = _create_pending_triage_draft(client, headers)
+
+    response = client.post(
+        f"/api/triage-drafts/{draft_id}/reject",
+        headers=headers,
+        json={"decision_note": "Not suitable for this case"},
+    )
+    assert response.status_code == 200
+    assert response.json["status"] == "rejected"
+    assert response.json["audit"]["action"] == "triage_rejected"
+    assert response.json["audit"]["staff_user_id"] == staff_id
+
+    audit_records = db.session.scalars(
+        db.select(AuditLog).where(
+            AuditLog.resource_type == "triage_draft",
+            AuditLog.resource_id == draft_id,
+            AuditLog.action == "triage_rejected",
+        )
+    ).all()
+    assert len(audit_records) == 1
+    audit = audit_records[0]
+    assert audit.staff_user_id == staff_id
+    assert audit.action == "triage_rejected"
+    assert audit.resource_type == "triage_draft"
+    assert audit.resource_id == draft_id
+    assert audit.timestamp is not None
