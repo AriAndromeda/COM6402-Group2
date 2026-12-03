@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 
 from app.database import db
+from app.utils.encryption import decrypt_field
 
 
 class TriageDraft(db.Model):
@@ -34,6 +35,10 @@ class TriageDraft(db.Model):
     simulated = db.Column(db.Boolean, nullable=False, default=True)
     is_live = db.Column(db.Boolean, nullable=False, default=False)
     generation_path = db.Column(db.String(60), nullable=True)
+    origin = db.Column(db.String(12), nullable=False, default="ai")
+    original_snapshot = db.Column(db.Text, nullable=True)
+    reviewed_request_updated_at = db.Column(db.DateTime, nullable=True)
+    revision = db.Column(db.Integer, nullable=False, default=0)
     # US08c accountability: who edited / decided.
     last_edited_by_staff_id = db.Column(
         db.Integer, db.ForeignKey("staff_user.id"), nullable=True
@@ -67,6 +72,10 @@ class TriageDraft(db.Model):
         return data if isinstance(data, list) else []
 
     def to_dict(self):
+        original = self.original_recommendation
+        snapshot_state = "available" if original is not None else (
+            "missing" if self.original_snapshot is None else "unreadable"
+        )
         return {
             "id": self.id,
             "request_id": self.request_id,
@@ -86,6 +95,10 @@ class TriageDraft(db.Model):
             "simulated": bool(self.simulated),
             "is_live": bool(self.is_live),
             "generation_path": self.generation_path,
+            "origin": self.origin,
+            "original_recommendation": original,
+            "original_snapshot_state": snapshot_state,
+            "revision": self.revision,
             "last_edited_by_staff_id": self.last_edited_by_staff_id,
             "staff_assessment_edited": bool(self.staff_assessment_edited),
             "decided_by_staff_id": self.decided_by_staff_id,
@@ -96,3 +109,18 @@ class TriageDraft(db.Model):
             "created_at": str(self.created_at),
             "updated_at": str(self.updated_at),
         }
+
+    @property
+    def original_recommendation(self):
+        if self.original_snapshot is None:
+            return None
+        try:
+            snapshot = json.loads(decrypt_field(self.original_snapshot))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(snapshot, dict) or not all(
+            isinstance(snapshot.get(field), str) and snapshot[field].strip()
+            for field in ("summary", "rationale", "support_option")
+        ):
+            return None
+        return snapshot

@@ -467,3 +467,55 @@ area at dashboard read time, and includes all valid retained history. It does
 not model current staffing, queue size, or changes in demand. Recent rollout,
 reopened legacy requests, and changes in service patterns can affect how
 representative the estimate is.
+
+## US21 staff triage review and transparency
+
+The staff request detail links to a protected triage review page. Staff can
+generate a recommendation, compare the original with the working assessment,
+or write an assessment without making an AI call. Review pages and protected
+triage responses use `Cache-Control: no-store`.
+
+`POST /api/requests/{request_id}/triage/assessments` requires a staff or
+supervisor Bearer token. Submit `summary`, `category`, `priority`, `rationale`
+and `support_option`. It returns a staff-origin pending draft and records
+`triage_assessment_created` in the same transaction. It does not change the
+request. Use the existing US08c edit, approve, reject and abandon operations to
+continue review. Approval changes request category and priority only.
+
+Draft read responses include an `origin`, a `revision`, and an immutable
+`original_recommendation` where available. The snapshot contains the validated
+recommendation, original incomplete and missing-field indicators, actual
+recommendation source, and any recognised fallback reason or attempted provider.
+The snapshot is encrypted when the existing encryption key is configured.
+The `original_snapshot_state` is `available`, `missing`, or `unreadable`.
+Staff-authored and legacy drafts have no captured original. Unreadable
+snapshots expose no stored content and block approval. Staff can reject or
+abandon the draft and write a new assessment.
+
+Every draft PATCH and POST to approve, reject or abandon requires a JSON
+object with the non-negative integer `revision` from the reviewed draft.
+For example, `{"revision": 2}` approves revision 2. Missing, null,
+Boolean, fractional, negative or otherwise invalid revisions return `400`.
+An outdated revision or a conflicting decision returns `409`. An unsuccessful
+mutation leaves the draft, confirmed request, bookings and decision audit
+unchanged.
+
+Approval also compares the confirmed request's update timestamp captured
+when the draft was generated or the manual assessment was saved. A changed
+request or a legacy draft without a captured version returns `409` with
+`code: "request_review_stale"`. Staff must review the current request and
+save a new assessment before applying a decision. Editing the old draft
+does not refresh its captured version. The draft list supplies
+`request_review_current` for the review page. Approval applies category
+and priority and records the decision in one transaction.
+
+For an incomplete AI placeholder, staff must supply their own summary,
+rationale and support option and resolve the missing-information indicators.
+Case, whitespace and punctuation alone do not count as a replacement.
+This check cannot establish clinical or operational correctness. The manual
+form remains available if AI is blocked or unavailable. Generation and
+saving a draft leave the confirmed request unchanged.
+
+The transactional `init-db` upgrade adds origin, snapshot, revision and
+reviewed-request timestamp columns. Existing records remain intact and
+original recommendations or review versions are not inferred for them.

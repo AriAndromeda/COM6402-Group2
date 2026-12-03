@@ -20,6 +20,7 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_safe
 
+
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
 OUTSTANDING_REQUEST_STATUSES = ("new", "in progress")
@@ -356,6 +357,129 @@ def get_staff_api_token(user):
     )
 
     return os.environ.get(variable_name)
+
+
+TRIAGE_FIELDS = ("summary", "category", "priority", "rationale", "support_option")
+TRIAGE_CATEGORIES = ("welfare", "cooling", "practical-assistance", "medical")
+TRIAGE_PRIORITIES = ("low", "medium", "high", "critical")
+TRIAGE_LIMITATIONS = {
+    "external_calls_disabled": "External AI calls are disabled. Review this fallback before applying any decision.",
+    "rate_limit": "The provider rate limit was reached. A fallback was used.",
+    "timeout": "The AI provider timed out. A fallback was used.",
+    "provider_error": "The AI provider was unavailable. A fallback was used.",
+    "invalid_provider_response": "The provider response could not be validated. A rule-based fallback was used.",
+}
+
+
+def _triage_api(token, method, path, payload=None):
+    try:
+        response = requests.request(
+            method, f"{API_BASE}{path}", json=payload,
+            headers={"Authorization": f"Bearer {token}"}, timeout=15,
+        )
+        status = response.status_code
+        if status in (200, 201):
+            return response.json(), status, None
+        if status == 409:
+            conflict = response.json()
+            if isinstance(conflict, dict) and conflict.get("code") == "request_review_stale":
+                return None, 409, "The confirmed request changed or has no recorded review version. Open the request and save a new assessment."
+        messages = {
+            400: "The assessment is invalid or incomplete. Review the required fields before applying it.",
+            403: "Staff API authorisation was rejected.",
+            404: "The request or draft could not be found.",
+            409: "The draft changed or is no longer open. Review the latest version before trying again.",
+            422: "AI processing was blocked for this request. You can write a staff assessment.",
+        }
+        if status == 401:
+            status = 403
+        return None, status, messages.get(status, "The triage service is unavailable. Try again when it is available.")
+    except (requests.RequestException, ValueError):
+        logger.warning("Unable to read the triage API response")
+        return None, 503, "The triage service is unavailable. Try again when it is available."
+
+
+def _valid_triage_listing(drafts, request_id):
+    if not isinstance(drafts, list):
+        return False
+    ids = set()
+    for draft in drafts:
+        if (
+            not isinstance(draft, dict)
+            or type(draft.get("id")) is not int or draft["id"] <= 0 or draft["id"] in ids
+            or type(draft.get("revision")) is not int or draft["revision"] < 0
+            or draft.get("request_id", request_id) != request_id
+            or type(draft.get("request_review_current", True)) is not bool
+            or draft.get("original_snapshot_state") not in (None, "available", "missing", "unreadable")
+            or draft.get("status") not in ("pending_review", "approved", "rejected", "abandoned")
+        ):
+            return False
+        ids.add(draft["id"])
+        original = draft.get("original_recommendation")
+        if original is not None and (
+            not isinstance(original, dict)
+            or not isinstance(original.get("fallback_reason"), (str, type(None)))
+            or not isinstance(original.get("missing_fields", []), list)
+            or any(not isinstance(field, str) for field in original.get("missing_fields", []))
+        ):
+            return False
+    return True
+
+
+def _triage_action(request, request_id, drafts, token):
+    action = request.POST.get("action")
+    root = f"/requests/{request_id}/triage"
+    fields = {field: request.POST.get(field, "") for field in TRIAGE_FIELDS}
+    if action == "generate":
+        return _triage_api(token, "POST", root)
+    if action == "manual":
+        return _triage_api(token, "POST", f"{root}/assessments", fields)
+    draft = next((row for row in drafts if str(row["id"]) == request.POST.get("draft_id")), None)
+    if draft is None or action not in ("save", "approve", "reject", "abandon"):
+        return None, 400, "Select a valid draft and review action."
+    if request.POST.get("revision") != str(draft["revision"]):
+        return None, 409, "The draft changed. Review the latest version before trying again."
+    payload = {"revision": draft["revision"]}
+    path = f"/triage-drafts/{draft['id']}"
+    if action == "save":
+        payload.update(fields)
+        if request.POST.get("info_confirmed") == "on":
+            payload.update(incomplete=False, missing_fields=[])
+        return _triage_api(token, "PATCH", path, payload)
+    return _triage_api(token, "POST", f"{path}/{action}", payload)
+
+
+@never_cache
+@login_required
+@require_http_methods(["GET", "HEAD", "POST"])
+def triage_review(request, request_id):
+    if not request.user.is_active or not request.user.groups.filter(name="Heat Shield Staff").exists():
+        raise PermissionDenied("You are not authorised to review triage assessments.")
+    token = get_staff_api_token(request.user)
+    drafts, error, status = [], None, 200
+    if token is None:
+        error, status = "Staff API authorisation is unavailable.", 503
+    else:
+        listing, status, error = _triage_api(token, "GET", f"/requests/{request_id}/triage/drafts")
+        drafts = listing.get("drafts") if isinstance(listing, dict) else None
+        if error is None and (
+            not _valid_triage_listing(drafts, request_id)
+            or listing.get("request_id", request_id) != request_id
+        ):
+            drafts, status, error = [], 503, "The triage service returned an unavailable draft list."
+        if error is None and request.method == "POST":
+            _, status, error = _triage_action(request, request_id, drafts, token)
+            if error is None:
+                return redirect("dashboard:triage_review", request_id=request_id)
+    for draft in drafts or []:
+        original = draft.get("original_recommendation") or {}
+        draft["limitation"] = TRIAGE_LIMITATIONS.get(original.get("fallback_reason"))
+        draft["status_label"] = draft["status"].replace("_", " ")
+    return render(request, "dashboard/triage_review.html", {
+        "request_id": request_id, "drafts": drafts or [], "error": error,
+        "categories": TRIAGE_CATEGORIES, "priorities": TRIAGE_PRIORITIES,
+    }, status=status)
+
 
 def update_request_status(user, request_id, new_status):
     """Update a support request through the authenticated Flask API."""

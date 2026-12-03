@@ -37,4 +37,5 @@ urlpatterns = [
         views.request_detail,
         name="request_detail",
     ),
+    path("requests/<int:request_id>/triage/", views.triage_review, name="triage_review"),
 ]
