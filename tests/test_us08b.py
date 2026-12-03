@@ -1,8 +1,23 @@
 """US08b – AI triage drafts stay isolated from confirmed records."""
 
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier
 
-from app import Booking, CoolingCentre, SupportRequest, TriageDraft, db
+import pytest
+from sqlalchemy import event
+
+from app import (
+    Booking,
+    CoolingCentre,
+    StaffUser,
+    SupportRequest,
+    TriageDraft,
+    _close_triage_draft,
+    app,
+    db,
+)
 
 
 def _create_request(
@@ -239,4 +254,124 @@ class TestDraftIsolation:
                 headers=staff_headers,
             ).status_code
             == 404
+        )
+
+    def test_atomic_close_rejects_second_conflicting_decision(
+        self, client, staff_headers
+    ):
+        """Second close must lose when the draft is no longer pending."""
+        row = _create_request()
+        triage = client.post(
+            f"/api/requests/{row.id}/triage",
+            headers=staff_headers,
+        ).get_json()
+        draft = db.session.get(TriageDraft, triage["draft_id"])
+
+        first, changed = _close_triage_draft(draft, "rejected")
+        assert changed is True
+        assert first.status == "rejected"
+
+        second, second_changed = _close_triage_draft(draft, "abandoned")
+        assert second_changed is None
+        assert second.status == "rejected"
+
+
+@pytest.fixture
+def us08b_file_db(tmp_path):
+    """File SQLite DB so concurrent close tests share one database."""
+    database_path = tmp_path / "us08b_test.db"
+    app.config.update(
+        TESTING=True,
+        SQLALCHEMY_DATABASE_URI=f"sqlite:///{database_path.as_posix()}",
+    )
+    engines = db._app_engines.setdefault(app, {})
+    for engine in list(engines.values()):
+        engine.dispose()
+    engines.clear()
+    engines[None] = db._make_engine(
+        None,
+        {
+            "url": app.config["SQLALCHEMY_DATABASE_URI"],
+            "connect_args": {"timeout": 10},
+        },
+        app,
+    )
+    token = "us08b-concurrency-test-token"
+    with app.app_context():
+        db.create_all()
+        db.session.add(
+            StaffUser(
+                username="us08b_concurrency_staff",
+                role="staff",
+                token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                is_active=True,
+            )
+        )
+        db.session.commit()
+        yield app.test_client(), token
+        db.session.remove()
+        db.drop_all()
+
+
+def test_concurrent_reject_and_abandon_only_one_wins(us08b_file_db):
+    """Competing reject/abandon must not both succeed (atomic close)."""
+    client, token = us08b_file_db
+    headers = {"Authorization": f"Bearer {token}"}
+
+    request_resp = client.post(
+        "/api/requests",
+        json={
+            "description": "Concurrent draft close case",
+            "category": "cooling",
+            "area": "Bolton",
+        },
+    )
+    assert request_resp.status_code == 201
+    request_id = request_resp.get_json()["id"]
+
+    triage = client.post(
+        f"/api/requests/{request_id}/triage",
+        headers=headers,
+    )
+    assert triage.status_code == 200
+    draft_id = triage.get_json()["draft_id"]
+
+    barrier = Barrier(2, timeout=10)
+
+    def synchronise_draft_load(target, context):
+        if target.id == draft_id:
+            barrier.wait()
+
+    event.listen(TriageDraft, "load", synchronise_draft_load)
+
+    def close_draft(path):
+        with app.test_client() as thread_client:
+            return thread_client.post(
+                f"/api/triage-drafts/{draft_id}/{path}",
+                headers=headers,
+            ).status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(
+                executor.map(close_draft, ["reject", "abandon"])
+            )
+    finally:
+        event.remove(TriageDraft, "load", synchronise_draft_load)
+
+    assert sorted(results) == [200, 409]
+
+    with app.app_context():
+        draft = db.session.get(TriageDraft, draft_id)
+        assert draft is not None
+        assert draft.status in ("rejected", "abandoned")
+        assert draft.applied is False
+        assert (
+            db.session.query(TriageDraft)
+            .filter(
+                TriageDraft.id == draft_id,
+                TriageDraft.status == "pending_review",
+            )
+            .count()
+            == 0
         )

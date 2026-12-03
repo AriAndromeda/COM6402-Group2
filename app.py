@@ -459,15 +459,35 @@ def _persist_triage_draft(request_id, suggestion):
 
 
 def _close_triage_draft(draft, new_status):
-    """Mark a draft rejected/abandoned without touching live records."""
+    """Mark a draft rejected/abandoned without touching live records.
+
+    Uses a conditional UPDATE so only one concurrent close can win when two
+    staff reject/abandon the same pending draft at once (US08b review).
+    """
     if draft.status == new_status and draft.applied is False:
         return draft, False
-    if draft.status != "pending_review":
+
+    now = datetime.now(timezone.utc)
+    result = db.session.execute(
+        update(TriageDraft)
+        .where(
+            TriageDraft.id == draft.id,
+            TriageDraft.status == "pending_review",
+        )
+        .values(
+            status=new_status,
+            applied=False,
+            updated_at=now,
+        )
+    )
+
+    if result.rowcount != 1:
+        db.session.rollback()
+        db.session.refresh(draft)
         return draft, None
-    draft.status = new_status
-    draft.applied = False
-    draft.updated_at = datetime.now(timezone.utc)
+
     db.session.commit()
+    db.session.refresh(draft)
     return draft, True
 
 
