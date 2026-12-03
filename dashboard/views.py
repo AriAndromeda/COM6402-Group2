@@ -14,7 +14,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import UserCreationForm
 from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError, transaction
-from django.views.decorators.http import require_http_methods
+from django.utils import timezone
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_http_methods, require_safe
 
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
@@ -57,14 +59,14 @@ def public_home(request):
 
 
 def _get_json(path):
-    """Fetch JSON from the Flask API, or return an empty list on failure."""
+    """Fetch JSON from the Flask API, or return None on failure."""
     try:
         resp = requests.get(f"{API_BASE}{path}", timeout=5)
         if resp.status_code == 200:
             return resp.json()
     except (requests.RequestException, ValueError):
         logger.warning("Flask API unreachable at %s%s", API_BASE, path)
-    return []
+    return None
 
 def _requests_path(status="", priority="", area="", category=""):
     """Build /requests path with optional Flask filter query params (US07b)."""
@@ -94,7 +96,23 @@ def _apply_search(requests_data, query):
         or needle == str(row.get("id", ""))
     ]
 
+
+def _dashboard_refresh_seconds():
+    value = settings.DASHBOARD_REFRESH_SECONDS
+    if type(value) is int or isinstance(value, str):
+        try:
+            seconds = int(value)
+        except ValueError:
+            pass
+        else:
+            if 5 <= seconds <= 3600:
+                return seconds
+    return 30
+
+
+@never_cache
 @login_required
+@require_safe
 def index(request):
     """Render the searchable Heat Shield dashboard for authorised staff."""
     if not request.user.groups.filter(
@@ -114,7 +132,8 @@ def index(request):
     )
     # Metrics stay based on the full queue (US07a behaviour).
     all_requests = _get_json("/requests")
-    if not isinstance(all_requests, list):
+    data_unavailable = not isinstance(all_requests, list)
+    if data_unavailable:
         all_requests = []
 
     # Queue: reuse the full list when no Flask filters are set (avoid a second fetch).
@@ -126,6 +145,7 @@ def index(request):
         queue_path = _requests_path(status=status, priority=priority, area=area)
         requests_data = _get_json(queue_path)
         if not isinstance(requests_data, list):
+            data_unavailable = True
             requests_data = []
     else:
         requests_data = list(all_requests)
@@ -145,6 +165,7 @@ def index(request):
     # Fetch cooling centres from Flask API.
     centres_data = _get_json("/centres")
     if not isinstance(centres_data, list):
+        data_unavailable = True
         centres_data = []
 
     # Build centre availability list with capacity info.
@@ -186,6 +207,9 @@ def index(request):
         "total_capacity": total_capacity,
         "total_available": total_available,
         "overall_utilisation_pct": overall_utilisation,
+        "refresh_seconds": _dashboard_refresh_seconds(),
+        "data_unavailable": data_unavailable,
+        "updated_at": timezone.now(),
         # US07b form state
         "filter_status": status,
         "filter_priority": priority,

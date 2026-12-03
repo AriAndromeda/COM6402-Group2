@@ -132,7 +132,18 @@ DJANGO_FLASK_API_URL=http://127.0.0.1:5001/api python manage.py runserver 8000
 
 The `DJANGO_FLASK_API_URL` environment variable tells Django where to fetch data from the Flask API. Default is `http://127.0.0.1:5000/api`.
 
+The staff dashboard refreshes its metrics, request queue, and centre availability
+every 30 seconds by default. Set `DASHBOARD_REFRESH_SECONDS` to an integer from
+5 to 3600 before starting Django. Invalid values fall back to 30 seconds.
+Refresh uses the filters already applied to the page. Use **Pause auto-refresh**
+to stop automatic updates or **Refresh now** to request an update. If an update
+fails or times out after 10 seconds, the dashboard keeps the previous data and
+displays a status message.
+
 ## Testing
+
+Run `node --test tests/test_us22_refresh.cjs` for the dashboard refresh script
+tests. These use Node.js's built-in test runner.
 
 ### Run all tests
 
