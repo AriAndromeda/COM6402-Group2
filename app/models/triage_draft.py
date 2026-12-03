@@ -38,6 +38,10 @@ class TriageDraft(db.Model):
     last_edited_by_staff_id = db.Column(
         db.Integer, db.ForeignKey("staff_user.id"), nullable=True
     )
+    # True once staff edited assessment content (not only incomplete flags).
+    staff_assessment_edited = db.Column(
+        db.Boolean, nullable=False, default=False
+    )
     decided_by_staff_id = db.Column(
         db.Integer, db.ForeignKey("staff_user.id"), nullable=True
     )
@@ -83,6 +87,7 @@ class TriageDraft(db.Model):
             "is_live": bool(self.is_live),
             "generation_path": self.generation_path,
             "last_edited_by_staff_id": self.last_edited_by_staff_id,
+            "staff_assessment_edited": bool(self.staff_assessment_edited),
             "decided_by_staff_id": self.decided_by_staff_id,
             "decided_at": (
                 self.decided_at.isoformat() if self.decided_at else None

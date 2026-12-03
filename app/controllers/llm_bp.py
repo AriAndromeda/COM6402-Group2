@@ -196,6 +196,7 @@ def ensure_triage_draft_us08c_columns():
     """
     column_defs = (
         "ADD COLUMN last_edited_by_staff_id INTEGER",
+        "ADD COLUMN staff_assessment_edited BOOLEAN DEFAULT 0 NOT NULL",
         "ADD COLUMN decided_by_staff_id INTEGER",
         "ADD COLUMN decided_at DATETIME",
         "ADD COLUMN decision_note TEXT",
@@ -226,24 +227,39 @@ def _optional_json_object():
     return data, None
 
 
+# Fields that count as a substantive staff assessment (US08c / US21).
+_ASSESSMENT_EDIT_FIELDS = (
+    "summary",
+    "category",
+    "priority",
+    "rationale",
+    "support_option",
+)
+
+
 def _draft_approval_block_reason(draft):
     """Return an error string if *draft* is not ready for staff approval."""
     if bool(draft.incomplete) or bool(draft.missing_fields):
         return (
             "Incomplete drafts cannot be approved; edit or reject them"
         )
-    for field in (
-        "summary",
-        "category",
-        "priority",
-        "rationale",
-        "support_option",
-    ):
+    for field in _ASSESSMENT_EDIT_FIELDS:
         value = getattr(draft, field, None)
         if not isinstance(value, str) or not value.strip():
             return (
                 "Incomplete drafts cannot be approved; edit or reject them"
             )
+    # Incomplete-guard drafts keep placeholder assessment text until staff
+    # rewrite it. Clearing only ``incomplete`` / ``missing_fields`` must not
+    # unlock approval for US21.
+    if (
+        draft.generation_path == "incomplete_guard"
+        and not bool(draft.staff_assessment_edited)
+    ):
+        return (
+            "Incomplete drafts need a staff assessment before approval; "
+            "edit summary, rationale, or support option, or reject them"
+        )
     return None
 
 
@@ -268,10 +284,13 @@ def triage_support_request(request_id):
         ).all()
     ]
 
+    # Description is encrypted at rest (US19); area stays plaintext so list
+    # filters and dashboards can match on it. Decrypting plaintext area under
+    # a live key fails Fernet and used to feed triage the "[encrypted]" sentinel.
     draft_input = {
         "description": app.decrypt_field(record.description),
         "category": record.category,
-        "area": app.decrypt_field(record.area),
+        "area": record.area,
         "priority": record.priority,
         "status": record.status,
     }
@@ -451,6 +470,8 @@ def edit_triage_draft(draft_id):
 
     values["last_edited_by_staff_id"] = g.current_staff.id
     values["updated_at"] = datetime.now(timezone.utc)
+    if any(field in values for field in _ASSESSMENT_EDIT_FIELDS):
+        values["staff_assessment_edited"] = True
 
     try:
         # Claim the pending draft atomically so edit cannot race approve/reject.

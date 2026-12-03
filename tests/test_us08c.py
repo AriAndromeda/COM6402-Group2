@@ -409,7 +409,9 @@ class TestApproveAndReject:
             },
         )
         assert edited.status_code == 200
-        assert edited.get_json()["draft"]["incomplete"] is False
+        body = edited.get_json()["draft"]
+        assert body["incomplete"] is False
+        assert body["staff_assessment_edited"] is True
 
         approved = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
@@ -419,6 +421,108 @@ class TestApproveAndReject:
         db.session.refresh(row)
         assert row.category == "cooling"
         assert row.priority == "high"
+
+    def test_cannot_approve_help_draft_by_clearing_incomplete_only(
+        self, client, staff_headers
+    ):
+        """Flag-only edit on an incomplete-guard draft is not a staff assessment."""
+        row = _create_request(description="Help")
+        triage = _triage(client, staff_headers, row.id)
+        draft_id = triage["draft_id"]
+        assert triage["suggestion"]["incomplete"] is True
+        assert triage["generation_path"] == "incomplete_guard"
+
+        edited = client.patch(
+            f"/api/triage-drafts/{draft_id}",
+            headers=staff_headers,
+            json={
+                "incomplete": False,
+                "missing_fields": [],
+            },
+        )
+        assert edited.status_code == 200
+        draft_body = edited.get_json()["draft"]
+        assert draft_body["incomplete"] is False
+        assert draft_body["missing_fields"] == []
+        assert draft_body["staff_assessment_edited"] is False
+
+        resp = client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=staff_headers,
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert body["applied"] is False
+        assert "staff assessment" in body["error"].lower()
+        db.session.refresh(row)
+        assert row.priority == "medium"
+
+    def test_triage_passes_plaintext_area_when_encryption_enabled(
+        self, client, staff_headers, monkeypatch
+    ):
+        """Area is stored plaintext; triage must not feed decrypt's failure sentinel."""
+        import importlib
+
+        from cryptography.fernet import Fernet
+
+        import app as app_module
+        from triage import generate_triage_draft as real_generate
+
+        llm_module = importlib.import_module("app.controllers.llm_bp")
+        key = Fernet.generate_key()
+        fernet = Fernet(key)
+
+        def patched_encrypt(plaintext):
+            if plaintext is None:
+                return None
+            return fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+        def patched_decrypt(ciphertext):
+            if ciphertext is None:
+                return None
+            try:
+                return fernet.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
+            except Exception:
+                return "[encrypted]"
+
+        monkeypatch.setattr(app_module, "encrypt_field", patched_encrypt)
+        monkeypatch.setattr(app_module, "decrypt_field", patched_decrypt)
+
+        captured = {}
+
+        def capture_generate(request_data):
+            captured["area"] = request_data.get("area")
+            captured["description"] = request_data.get("description")
+            return real_generate(request_data)
+
+        monkeypatch.setattr(llm_module, "generate_triage_draft", capture_generate)
+
+        created = client.post(
+            "/api/requests",
+            json={
+                "description": (
+                    "Elderly resident in Bolton needs a cool space during "
+                    "the heatwave"
+                ),
+                "category": "cooling",
+                "area": "Bolton",
+                "priority": "medium",
+            },
+        )
+        assert created.status_code == 201
+        request_id = created.get_json()["id"]
+
+        # Confirm description is ciphertext in the DB while area stays plain.
+        row = db.session.get(SupportRequest, request_id)
+        assert row.area == "Bolton"
+        assert row.description != (
+            "Elderly resident in Bolton needs a cool space during the heatwave"
+        )
+
+        _triage(client, staff_headers, request_id)
+        assert captured["area"] == "Bolton"
+        assert captured["area"] != "[encrypted]"
+        assert "Elderly resident" in captured["description"]
 
     def test_cannot_approve_when_missing_fields_remain(
         self, client, staff_headers
@@ -959,6 +1063,7 @@ def test_ensure_triage_draft_us08c_columns_upgrades_legacy_table(tmp_path):
         }
         assert {
             "last_edited_by_staff_id",
+            "staff_assessment_edited",
             "decided_by_staff_id",
             "decided_at",
             "decision_note",
@@ -1031,6 +1136,7 @@ def test_init_db_upgrades_legacy_triage_draft_columns(tmp_path):
         }
         assert {
             "last_edited_by_staff_id",
+            "staff_assessment_edited",
             "decided_by_staff_id",
             "decided_at",
             "decision_note",

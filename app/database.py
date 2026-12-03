@@ -33,6 +33,7 @@ def init_db():
             }
             for name, sql_type in (
                 ("last_edited_by_staff_id", "INTEGER"),
+                ("staff_assessment_edited", "BOOLEAN DEFAULT 0 NOT NULL"),
                 ("decided_by_staff_id", "INTEGER"),
                 ("decided_at", "DATETIME"),
                 ("decision_note", "TEXT"),
