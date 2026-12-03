@@ -29,6 +29,9 @@ Successful response (200 OK):
 
 Endpoint: GET /api/requests
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 Purpose:
 Retrieve support requests, optionally filtered by
 category, status, priority or area.
@@ -96,6 +99,9 @@ Invalid request:
 
 Endpoint: GET /api/requests/{id}
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 200 OK – Returns the matching support request.
 
 404 Not Found – Request does not exist.
@@ -153,6 +159,9 @@ Invalid request:
 
 Endpoint: GET /api/centres
 
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
+
 Successful response:
 200 OK – Returns a JSON list of cooling centres.
 
@@ -161,6 +170,9 @@ An empty list is returned when no centres exist.
 ### 7.3 Retrieve a Cooling Centre by ID
 
 Endpoint: GET /api/centres/{id}
+
+Authentication:
+Requires staff Bearer authentication (`Authorization: Bearer <token>`).
 
 Successful response:
 200 OK – Returns the requested cooling centre.
@@ -171,10 +183,10 @@ Not found:
 ## 8. Booking Endpoints
 
 POST /api/bookings
-Create a booking (201 Created).
+Create a booking (201 Created). Requires staff Bearer authentication.
 
 GET /api/bookings/{id}
-Retrieve a booking (200 OK or 404 Not Found).
+Retrieve a booking (200 OK or 404 Not Found). Requires staff Bearer authentication.
 
 Booking requests include:
 - request_id
