@@ -367,11 +367,14 @@ def get_staff_api_token(user):
         return None
 
     # Require canonical usernames to avoid ambiguous mappings.
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", user.username):
+    username = getattr(user, "username", None)
+    if not isinstance(username, str) or not re.fullmatch(
+        r"[a-z][a-z0-9_]{0,79}", username
+    ):
         return None
 
     variable_name = (
-        f"HEATSHIELD_API_TOKEN_{user.username.upper()}"
+        f"HEATSHIELD_API_TOKEN_{username.upper()}"
     )
 
     return os.environ.get(variable_name)

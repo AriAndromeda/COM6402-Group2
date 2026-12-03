@@ -28,6 +28,9 @@ class TestDashboardMetrics:
         ]
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -48,6 +51,9 @@ class TestDashboardMetrics:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -82,6 +88,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -109,6 +118,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -128,6 +140,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -144,6 +159,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -167,6 +185,9 @@ class TestDashboardApiErrorHandling:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -362,7 +383,7 @@ class US07cRequestDetailTests(TestCase):
         self.user.groups.add(self.group)
         self.client.force_login(self.user)
 
-        def mock_api(path):
+        def mock_api(path, **_kwargs):
             if path == "/requests":
                 return [{
                     "id": 1,
@@ -534,8 +555,11 @@ class TestUs07bSearchableQueue:
     def render_as_staff(self, request):
         """Render the searchable queue using an authorised mock staff user."""
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "queue_staff"
         request.user.groups.filter.return_value.exists.return_value = True
-        return index(request)
+        return index.__wrapped__(request)
 
     @patch("dashboard.views._get_json")
     def test_filter_form_is_shown(self, mock_get):
