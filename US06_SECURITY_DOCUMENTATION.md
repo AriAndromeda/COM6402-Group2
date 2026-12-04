@@ -28,9 +28,18 @@ Authenticated users without the required role receive HTTP 403.
 | Delete support request | DELETE /api/requests/<id> | Staff, Supervisor |
 | Create cooling centre | POST /api/centres | Staff, Supervisor |
 | Create booking | POST /api/bookings | Staff, Supervisor |
+| Generate AI triage draft | POST /api/requests/<id>/triage | Staff, Supervisor |
+| Edit AI triage draft | PATCH /api/triage-drafts/<id> | Staff, Supervisor |
+| Approve AI triage draft | POST /api/triage-drafts/<id>/approve | Staff, Supervisor |
+| Reject AI triage draft | POST /api/triage-drafts/<id>/reject | Staff, Supervisor |
+| Abandon AI triage draft | POST /api/triage-drafts/<id>/abandon | Staff, Supervisor |
 
 Support-request creation remains publicly accessible to
 support assistance submissions.
+
+AI triage drafts are isolated until staff approve them.
+Approve/reject/abandon require staff authentication and
+write an `AuditLog` row for the deciding staff member.
 
 ## Audit Logging
 
@@ -68,8 +77,12 @@ The implementation was verified using pytest, covering:
 - Database rollback following simulated audit failure
 - Staff provisioning and token generation
 - Supervisor permissions
+- Unauthenticated / wrong-role AI triage approve and reject
+- Audit records for AI triage approve and reject
+  (staff identity, action, resource, timestamp)
 
-Full regression result: 118 tests passed.
+Run `python -m pytest tests/test_us06.py` for the US06 suite,
+including the AI decision auth/audit cases closed after US08c.
 
 ## Limitations
 
@@ -78,7 +91,3 @@ Full regression result: 118 tests passed.
 - Token rotation and expiry are not implemented.
 - The application requires secure HTTPS deployment.
 - SQLite audit records are not tamper-proof.
-- AI recommendation approval cannot be verified until
-  the corresponding functionality is available.
-- Publicly accessible read endpoints require a separate
-  privacy and data-exposure assessment.

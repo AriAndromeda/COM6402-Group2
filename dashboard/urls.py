@@ -7,6 +7,13 @@ app_name = "dashboard"
 
 urlpatterns = [
     path("", views.index, name="index"),
+    path("duplicates/", views.duplicates, name="duplicates"),
+    path("requests/<int:request_id>/duplicate-history/", views.duplicate_history, name="duplicate_history"),
+    path(
+        "requests/<int:request_id>/duplicate-history/bookings/<int:booking_id>/cancel/",
+        views.cancel_duplicate_booking,
+        name="cancel_duplicate_booking",
+    ),
 
     path("accounts/", views.public_home, name="public_home"),
     path("accounts/register/", views.register, name="register"),
@@ -31,10 +38,16 @@ urlpatterns = [
         ),
         name="login",
     ),
+    path(
+        "logout/",
+        auth_views.LogoutView.as_view(next_page="dashboard:login"),
+        name="logout",
+    ),
 
     path(
         "requests/<int:request_id>/",
         views.request_detail,
         name="request_detail",
     ),
+    path("requests/<int:request_id>/triage/", views.triage_review, name="triage_review"),
 ]

@@ -112,13 +112,13 @@ def test_create_booking_happy_path(client, staff_headers):
     assert "id" in body
 
     # Remaining capacity reduced by spaces_required
-    centre_after = client.get(f"/api/centres/{centre_id}")
+    centre_after = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
     assert centre_after.status_code == 200
     assert centre_after.json["capacity"] == 10
     assert centre_after.json["spaces_available"] == 8
 
     # Booking can be retrieved
-    booking = client.get(f"/api/bookings/{body['id']}")
+    booking = client.get(f"/api/bookings/{body['id']}", headers=staff_headers)
     assert booking.status_code == 200
     assert booking.json["id"] == body["id"]
 
@@ -163,7 +163,7 @@ def test_reject_booking_when_centre_full(client, staff_headers):
     # Rejected booking must not be saved.
     assert _booking_count() == 1
 
-    centre_after = client.get(f"/api/centres/{centre_id}")
+    centre_after = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
     assert centre_after.status_code == 200
     assert centre_after.json["spaces_available"] == 0
 
@@ -190,7 +190,7 @@ def test_reject_booking_when_centre_closed(client, staff_headers):
     assert response.json["error"] == "Centre is closed"
     assert _booking_count() == 0
 
-    centre_after = client.get(f"/api/centres/{centre_id}")
+    centre_after = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
     assert centre_after.status_code == 200
     assert centre_after.json["spaces_available"] == 10
 
@@ -234,6 +234,6 @@ def test_reject_booking_when_request_exceeds_remaining_spaces(client, staff_head
     assert "error" in response.json
     assert _booking_count() == 1
 
-    centre_after = client.get(f"/api/centres/{centre_id}")
+    centre_after = client.get(f"/api/centres/{centre_id}", headers=staff_headers)
     assert centre_after.status_code == 200
     assert centre_after.json["spaces_available"] == 2

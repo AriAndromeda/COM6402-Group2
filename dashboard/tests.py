@@ -1,17 +1,20 @@
 """Tests for the US07a staff dashboard – metrics and availability calculations."""
 
-from unittest.mock import patch
-from django.test import RequestFactory
-from dashboard.views import index
 from unittest.mock import Mock, patch
+from unittest.mock import patch as mock_patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
-from django.test import TestCase
+from django.core.exceptions import PermissionDenied
+from django.test import RequestFactory, TestCase
 from django.urls import reverse
 
-from unittest.mock import patch as mock_patch
-from dashboard.views import get_staff_api_token
+from dashboard.views import (
+    FlaskApiAuthError,
+    _get_json,
+    get_staff_api_token,
+    index,
+)
 
 class TestDashboardMetrics:
     """Verify request metric counts are calculated correctly from API data."""
@@ -28,6 +31,9 @@ class TestDashboardMetrics:
         ]
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -48,6 +54,9 @@ class TestDashboardMetrics:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -82,6 +91,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -109,6 +121,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -128,6 +143,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -144,6 +162,9 @@ class TestDashboardCentres:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -167,6 +188,9 @@ class TestDashboardApiErrorHandling:
 
         request = self.factory.get("/")
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "dashboard_staff"
         request.user.groups.filter.return_value.exists.return_value = True
 
         response = index.__wrapped__(request)
@@ -240,6 +264,17 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 404)
+
+    @patch("dashboard.views._get_json")
+    def test_flask_auth_failure_returns_403_not_404(self, mock_get):
+        """Rejected staff API tokens must not look like a missing request."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        mock_get.side_effect = FlaskApiAuthError(401)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 403)
 
     @patch("dashboard.views._get_json")
     @patch("dashboard.views.update_request_status")
@@ -354,7 +389,36 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get("/")
 
         self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Sign out")
+        self.assertContains(response, 'action="/logout/"')
 
+    def test_staff_sign_out_ends_session_and_returns_to_login(self):
+        """Staff Sign out clears the Django session and returns to /login/."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        self.assertIn("_auth_user_id", self.client.session)
+
+        logout = reverse("dashboard:logout")
+        self.assertEqual(self.client.get(logout).status_code, 405)
+
+        response = self.client.post(logout)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], reverse("dashboard:login"))
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+        follow_up = self.client.get("/")
+        self.assertEqual(follow_up.status_code, 302)
+        self.assertIn("/login/", follow_up["Location"])
+
+    def test_staff_sign_out_requires_csrf_token(self):
+        """Reject staff logout without a valid CSRF token."""
+        self.user.groups.add(self.group)
+        csrf_client = self.client_class(enforce_csrf_checks=True)
+        csrf_client.force_login(self.user)
+
+        response = csrf_client.post(reverse("dashboard:logout"))
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("_auth_user_id", csrf_client.session)
 
     @patch("dashboard.views._get_json")
     def test_dashboard_links_to_request_details(self, mock_get):
@@ -362,7 +426,7 @@ class US07cRequestDetailTests(TestCase):
         self.user.groups.add(self.group)
         self.client.force_login(self.user)
 
-        def mock_api(path):
+        def mock_api(path, **_kwargs):
             if path == "/requests":
                 return [{
                     "id": 1,
@@ -495,9 +559,55 @@ class US07cCredentialSecurityTests(TestCase):
 
         self.assertIsNone(get_staff_api_token(self.user))
 
+    def test_non_string_username_cannot_resolve_token(self):
+        self.user.username = 12345
+
+        self.assertIsNone(get_staff_api_token(self.user))
+
     def test_missing_environment_token_is_rejected(self):
         with mock_patch.dict("os.environ", {}, clear=True):
             self.assertIsNone(get_staff_api_token(self.user))
+
+
+class TestFlaskReadAuthHelpers(TestCase):
+    """Cover staff-read helpers used after locking Flask GETs."""
+
+    @patch("dashboard.views.logger")
+    @patch("dashboard.views.requests.get")
+    def test_get_json_raises_when_flask_denies_read(self, mock_get, mock_logger):
+        mock_get.return_value = Mock(status_code=401)
+
+        with self.assertRaises(FlaskApiAuthError) as raised:
+            _get_json("/requests", token="staff-token")
+
+        self.assertEqual(raised.exception.status_code, 401)
+        mock_get.assert_called_once()
+        self.assertEqual(
+            mock_get.call_args.kwargs["headers"]["Authorization"],
+            "Bearer staff-token",
+        )
+        mock_logger.warning.assert_called_once()
+        self.assertIn("denied", mock_logger.warning.call_args.args[0])
+
+    @patch("dashboard.views.requests.get")
+    def test_get_json_returns_none_for_missing_resource(self, mock_get):
+        mock_get.return_value = Mock(status_code=404)
+
+        self.assertIsNone(_get_json("/requests/999", token="staff-token"))
+
+    @patch("dashboard.views._get_json")
+    def test_dashboard_index_auth_failure_returns_403(self, mock_get):
+        factory = RequestFactory()
+        request = factory.get("/")
+        request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "queue_staff"
+        request.user.groups.filter.return_value.exists.return_value = True
+        mock_get.side_effect = FlaskApiAuthError(403)
+
+        with self.assertRaises(PermissionDenied):
+            index.__wrapped__(request)
 
 class TestUs07bSearchableQueue:
     """US07b: search and filter support requests on the dashboard."""
@@ -534,8 +644,11 @@ class TestUs07bSearchableQueue:
     def render_as_staff(self, request):
         """Render the searchable queue using an authorised mock staff user."""
         request.user = Mock()
+        request.user.is_authenticated = True
+        request.user.is_active = True
+        request.user.username = "queue_staff"
         request.user.groups.filter.return_value.exists.return_value = True
-        return index(request)
+        return index.__wrapped__(request)
 
     @patch("dashboard.views._get_json")
     def test_filter_form_is_shown(self, mock_get):
@@ -556,13 +669,34 @@ class TestUs07bSearchableQueue:
             {"mode": "live"},  # AI configuration status
         ]
 
-        response = self.render_as_staff(self.factory.get("/", data={"q": "water"}))
+        response = self.render_as_staff(self.factory.get("/"))
 
         assert response.status_code == 200
         paths = [call.args[0] for call in mock_get.call_args_list]
         assert paths.count("/requests") == 1
         assert not any("?" in path for path in paths if path.startswith("/requests"))
         assert b"Urgent water assistance" in response.content
+
+    @patch("dashboard.views._get_json")
+    def test_free_text_search_calls_flask_api(self, mock_get):
+        """Dashboard free-text search is forwarded as API q, not post-filtered."""
+        mock_get.side_effect = [
+            self.sample_requests,  # metrics (unfiltered)
+            [self.sample_requests[0]],  # queue filtered by q
+            [],  # centres
+        ]
+
+        response = self.render_as_staff(
+            self.factory.get("/", data={"q": "water"})
+        )
+
+        assert response.status_code == 200
+        paths = [call.args[0] for call in mock_get.call_args_list]
+        filtered = [p for p in paths if p.startswith("/requests?")]
+        assert filtered, "expected a filtered /requests API call for q"
+        assert "q=water" in filtered[0]
+        assert b"Urgent water assistance" in response.content
+        assert b"General welfare check" not in response.content
 
     @patch("dashboard.views._get_json")
     def test_status_priority_area_filters_call_flask_api(self, mock_get):
@@ -594,7 +728,7 @@ class TestUs07bSearchableQueue:
     def test_combined_filters_and_search_match_results(self, mock_get):
         mock_get.side_effect = [
             self.sample_requests,  # metrics (unfiltered)
-            [self.sample_requests[0], self.sample_requests[2]],  # filtered queue
+            [self.sample_requests[0]],  # Flask already applied status/area/q
             [],  # centres
             {"mode": "live"},  # AI configuration status
         ]
@@ -606,6 +740,12 @@ class TestUs07bSearchableQueue:
         response = self.render_as_staff(request)
 
         assert response.status_code == 200
+        paths = [call.args[0] for call in mock_get.call_args_list]
+        filtered = [p for p in paths if p.startswith("/requests?")]
+        assert filtered
+        assert "status=new" in filtered[0]
+        assert "area=bolton" in filtered[0]
+        assert "q=water" in filtered[0]
         assert b"Urgent water assistance" in response.content
         assert b"General welfare check" not in response.content
         assert b"Cooling centre place needed" not in response.content

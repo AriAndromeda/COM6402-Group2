@@ -52,15 +52,23 @@ def create_app(config_overrides=None):
     # 2. Register blueprint controllers (routes layer).
     from app.controllers import (
         bookings_bp,
+        captcha_bp,
         centres_bp,
+        docs_bp,
+        duplicates_bp,
         llm_bp,
         requests_bp,
         supervisor_bp,
+        swagger_ui_bp,
     )
 
     app.register_blueprint(requests_bp)
     app.register_blueprint(centres_bp)
     app.register_blueprint(bookings_bp)
+    app.register_blueprint(duplicates_bp)
+    app.register_blueprint(captcha_bp)
+    app.register_blueprint(docs_bp)
+    app.register_blueprint(swagger_ui_bp)
     app.register_blueprint(supervisor_bp)
     app.register_blueprint(llm_bp)
 
@@ -108,10 +116,12 @@ from app.models import (             # noqa: E402
     SupportRequest,
     CoolingCentre,
     Booking,
+    DuplicateFlag,
     StaffUser,
     AuditLog,
     SecurityAuditLog,
     TriageDraft,
+    CaptchaNonce,
 )
 from app.utils import (              # noqa: E402
     ALLOWED_CATEGORIES,
@@ -131,8 +141,11 @@ from app.utils import (              # noqa: E402
     sanitize_input,
     validate_enum,
 )
-# US08b helper re-exported at package level (tests import it from ``app``).
-from app.controllers.llm_bp import _close_triage_draft  # noqa: E402
+# US08b/US08c helpers re-exported at package level (tests import from ``app``).
+from app.controllers.llm_bp import (  # noqa: E402
+    _close_triage_draft,
+    ensure_triage_draft_us08c_columns,
+)
 
 # Build the default application so ``python app.py`` and tests work without
 # explicitly calling create_app().

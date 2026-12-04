@@ -206,7 +206,7 @@ class TestUS04aCreateRequests:
         assert resp.status_code == 400
 
         # Verify the record was NOT mutated.
-        get_resp = client.get(f"/api/requests/{req_id}")
+        get_resp = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert get_resp.json["description"] == "Original"
 
     # --- AC item 2: Implement create endpoint that validates required fields
@@ -283,7 +283,9 @@ class TestUS04aCreateRequests:
         assert isinstance(id2, int) and id2 > 0
         assert id1 != id2
 
-    def test_created_request_retrievable_by_id(self, client: FlaskClient):
+    def test_created_request_retrievable_by_id(
+        self, client: FlaskClient, staff_headers: dict[str, str]
+    ):
         data = {
             "description": "Retrievable request",
             "category": "medical",
@@ -292,7 +294,7 @@ class TestUS04aCreateRequests:
         create_resp = client.post("/api/requests", json=data)
         req_id = create_resp.json["id"]
 
-        get_resp = client.get(f"/api/requests/{req_id}")
+        get_resp = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert get_resp.status_code == 200
         assert get_resp.json["description"] == "Retrievable request"
 
@@ -452,7 +454,7 @@ class TestUS04bUpdateRequests:
         client.patch(f"/api/requests/{req_id}", json={"status": "completed"}, headers=staff_headers)
 
         # Re-fetch from database via GET — confirms persistence.
-        get_resp = client.get(f"/api/requests/{req_id}")
+        get_resp = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert get_resp.status_code == 200
         assert get_resp.json["status"] == "completed"
 
@@ -469,7 +471,7 @@ class TestUS04bUpdateRequests:
 
         client.patch(f"/api/requests/{req_id}", json={"priority": "low"}, headers=staff_headers)
 
-        get_resp = client.get(f"/api/requests/{req_id}")
+        get_resp = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert get_resp.json["priority"] == "low"
 
     # --- AC item 3: Retrieve the request and confirm the update is visible
@@ -497,7 +499,7 @@ class TestUS04bUpdateRequests:
             headers=staff_headers,
         )
 
-        get_resp = client.get(f"/api/requests/{req_id}")
+        get_resp = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert get_resp.status_code == 200
         assert get_resp.json["description"] == "Updated description"
         assert get_resp.json["priority"] == "critical"
@@ -518,7 +520,7 @@ class TestUS04bUpdateRequests:
 
         client.patch(f"/api/requests/{req_id}", json={"status": "completed"}, headers=staff_headers)
 
-        get_resp = client.get(f"/api/requests/{req_id}")
+        get_resp = client.get(f"/api/requests/{req_id}", headers=staff_headers)
         assert get_resp.json["description"] == "Original desc"
         assert get_resp.json["category"] == "welfare"
         assert get_resp.json["area"] == "Bolton"
@@ -665,7 +667,7 @@ class TestDeleteRequests:
         )
         assert response.status_code == 204
 
-        result = client.get(f"/api/requests/{request_id}")
+        result = client.get(f"/api/requests/{request_id}", headers=staff_headers)
         assert result.status_code == 404
 
     def test_delete_nonexistent_returns_404(
@@ -679,60 +681,10 @@ class TestDeleteRequests:
 
         assert response.status_code == 404
 
+
 # ======================================================================
 # Environment configuration
 # ======================================================================
-
-class TestDeleteRequests:
-    """Regression tests for deleting support requests."""
-
-    def test_delete_existing_returns_204(self, client: FlaskClient, staff_headers: dict[str, str]):
-        response = client.post(
-            "/api/requests",
-            json={
-                "description": "To delete",
-                "category": "welfare",
-                "area": "Bolton"
-            }
-        )
-        assert response.status_code == 201
-        request_id = response.json["id"]
-
-        response = client.delete(
-            f"/api/requests/{request_id}",
-            headers=staff_headers
-        )
-
-        assert response.status_code == 204
-
-    def test_delete_removes_from_database(self, client: FlaskClient, staff_headers: dict[str, str]):
-        response = client.post(
-            "/api/requests",
-            json={
-                "description": "Gone soon",
-                "category": "cooling",
-                "area": "Manchester"
-            }
-        )
-        assert response.status_code == 201
-        request_id = response.json["id"]
-
-        response = client.delete(
-            f"/api/requests/{request_id}",
-            headers=staff_headers
-        )
-        assert response.status_code == 204
-
-        result = client.get(f"/api/requests/{request_id}")
-        assert result.status_code == 404
-
-    def test_delete_nonexistent_returns_404(self, client: FlaskClient, staff_headers: dict[str, str]):
-        response = client.delete(
-            "/api/requests/9999",
-            headers=staff_headers
-        )
-
-        assert response.status_code == 404
 
 class TestPortEnvironmentVariable:
     """Tests for selecting the Flask port from the PORT variable."""

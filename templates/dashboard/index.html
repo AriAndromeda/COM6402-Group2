@@ -27,6 +27,17 @@
         header h1 { font-size: 1.6rem; font-weight: 700; }
         header p { margin-top: 0.3rem; opacity: 0.85; font-size: 0.95rem; }
 
+        .header-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            align-items: center;
+        }
+
+        .header-actions form {
+            margin: 0;
+        }
+
         .refresh-btn {
             background: rgba(255,255,255,0.2);
             color: white;
@@ -472,9 +483,15 @@
         <h1>Heat Shield – Staff Dashboard</h1>
         <p>Current requests and centre capacity</p>
     </div>
-    <div>
+    <div class="header-actions">
         <button type="button" class="refresh-btn" id="dashboard-refresh" hidden>Refresh now</button>
         <button type="button" class="refresh-btn" id="dashboard-pause" hidden>Pause auto-refresh</button>
+        {% if user.is_authenticated %}
+        <form method="post" action="{% url 'dashboard:logout' %}">
+            {% csrf_token %}
+            <button type="submit" class="refresh-btn">Sign out</button>
+        </form>
+        {% endif %}
     </div>
 </header>
 
@@ -584,6 +601,7 @@
     <!-- ====== US07b SEARCHABLE QUEUE ====== -->
     <div class="filter-panel">
         <h2>Searchable Support Queue</h2>
+        <p class="section-note"><a href="{% url 'dashboard:duplicates' %}">Review potential duplicates</a></p>
         <form method="get" action="{{ request.path }}">
             <div class="filter-grid">
                 <div class="filter-field">

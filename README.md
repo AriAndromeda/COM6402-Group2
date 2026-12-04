@@ -22,31 +22,37 @@ A staff dashboard for managing cooling-centre support requests. The application 
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/api/health` | GET | Health check – returns `{"status": "ok"}` |
-| `/api/requests` | GET | List all support requests (filterable by `category`, `area`, `priority`, `status`) |
-| `/api/requests/<id>` | GET / PATCH / DELETE | Get, update, or delete a single request |
-| `/api/centres` | GET / POST | List centres or create a new one |
-| `/api/centres/<id>` | GET | Get a single centre |
-| `/api/bookings` | POST | Book spaces at a centre (reduces `spaces_available`) |
-| `/api/bookings/<id>` | GET | Get a booking by ID |
+| `/api/health` | GET | Health check – returns `{"status": "ok"}` (public) |
+| `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`, free-text `q`) |
+| `/api/requests` | POST | Public create of a support request (requires CAPTCHA from `GET /api/captcha`) |
+| `/api/captcha` | GET | Issue a short-lived math CAPTCHA for public submissions (rate-limited; set `HEATSHIELD_CAPTCHA_SECRET` outside development) |
+| `/api/requests/<id>` | GET / PATCH / DELETE | Staff-only get/update/delete of a single request |
+| `/api/centres` | GET / POST | Staff-only list or create centres |
+| `/api/centres/<id>` | GET | Staff-only get of a single centre |
+| `/api/bookings` | POST | Staff-only book spaces at a centre (reduces `spaces_available`) |
+| `/api/bookings/<id>` | GET | Staff-only get of a booking by ID |
 | `/api/llm/status` | GET | LLM adapter status (provider/mode; never returns API keys) |
 | `/api/llm/generate` | POST | Staff-only advice generation via mock or OpenAI-compatible provider |
 | `/api/requests/<id>/triage` | POST | Staff-only AI triage **draft** (persisted separately; does not auto-apply) |
 | `/api/requests/<id>/triage/drafts` | GET | List isolated triage drafts for a request (US08b) |
 | `/api/triage-drafts/<id>` | GET | Fetch one triage draft |
+| `/api/triage-drafts/<id>` | PATCH | Staff edit of a pending draft (does not apply) |
+| `/api/triage-drafts/<id>/approve` | POST | Approve draft; save category/priority on the request |
 | `/api/triage-drafts/<id>/reject` | POST | Reject a draft without changing confirmed records |
 | `/api/triage-drafts/<id>/abandon` | POST | Abandon a draft without changing confirmed records |
 
 **LLM adapter (US13):** defaults to safe **mock** mode. Optional live provider via `HEATSHIELD_LLM_*` env vars (requires `HEATSHIELD_LLM_ALLOW_EXTERNAL=true`). `/api/llm/generate` needs staff Bearer auth. Prompts max 2000 chars; fictional case text only. Rate limits / errors fall back to clearly labelled mock output. See `API_DOCUMENTATION.md`.
 
-**AI triage (US08a/US08b):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Generating, rejecting or abandoning drafts never updates the stored request or bookings. Incomplete cases are flagged instead of inventing details. Staff accept/apply is out of scope until US08c.
+**AI triage (US08a/US08b/US08c):** `POST /api/requests/<id>/triage` returns a structured draft for staff review and stores it in a separate `triage_draft` table. Staff can edit pending drafts, then **approve** (applies category/priority to the live request) or **reject/abandon** (leave confirmed records unchanged). Incomplete drafts cannot be approved until edited. Decisions are audit-logged to the responsible staff member. US20 also blocks triage when the request description seeks clinical advice.
+
+**Medical advice filter (US20):** diagnosis, prescription/dosage and personalised treatment requests are blocked before AI runs (`422` with disclaimer + NHS 111 / 999 redirects). General heat-health guidance remains allowed. AI output is scanned and redacted if clinical instructions appear (every triage text field is checked). Blocks are written to `SecurityAuditLog` as `MEDICAL_ADVICE_BLOCKED`. Matching is regex-based, not clinical NLP — paraphrases can be missed; staff judgement still applies.
 
 **Models:**
 
 - **SupportRequest** – `description`, `category`, `area`, `priority`, `status`, timestamps (`created_at`, `updated_at`). Statuses: `new`, `in progress`, `completed`.
 - **CoolingCentre** – `name`, `area`, `capacity`, `spaces_available`, `opening_hours`, `status` (open/closed).
 - **Booking** – Links a request to a centre with date, time, and spaces required.
-- **TriageDraft** – Isolated AI suggestion (`pending_review` / `rejected` / `abandoned`); never auto-applied.
+- **TriageDraft** – Isolated AI suggestion (`pending_review` / `rejected` / `abandoned` / `approved`); applies only after staff approval.
 
 ### Django Dashboard (`dashboard/`)
 
@@ -93,7 +99,7 @@ If you prefer to start services individually:
 #### 1. Install dependencies
 
 ```bash
-python -m pip install flask flask-sqlalchemy pytest django requests cryptography
+python -m pip install flask flask-sqlalchemy flask-swagger-ui PyYAML pytest django requests cryptography
 ```
 
 Or use the project's virtual environment (recommended):
@@ -115,6 +121,9 @@ PORT=5001 python app.py
 ```
 
 Flask serves on `http://127.0.0.1:<port>` with debug mode enabled. The database (`heatshield.db`) is created automatically on first run.
+
+Interactive API docs (Swagger UI) are at `http://127.0.0.1:<port>/api/docs/`
+(OpenAPI source: `openapi.yaml`, also served at `/api/openapi.json`).
 
 #### 3. Start Django Dashboard
 
@@ -156,6 +165,7 @@ python -m pytest tests/ dashboard/tests.py -v
 | File | Coverage |
 |---|---|
 | `tests/test_bookings.py` | Flask API – CRUD, validation, filtering, error handling (82 assertions) |
+| `tests/test_api_thorough.py` | OpenAPI/Swagger docs + end-to-end API flows, auth matrix, contract shapes |
 | `dashboard/tests.py` | Django dashboard – metric counts, centre utilisation, empty data, API failure handling (7 tests) |
 | `tests/test_us19.py` | Security testing – input sanitisation, generic errors, encryption at rest, security event logging (22 tests) |
 
@@ -200,7 +210,7 @@ Tests use an in-memory SQLite database for the Flask side and mocked HTTP respon
 
 ## Notes
 
-- **Authentication** – Protected Flask API operations require US06 staff Bearer tokens. Django dashboard access requires membership in the `Heat Shield Staff` group.
+- **Authentication** – Flask **read** routes for requests, centres and bookings require US06 staff Bearer tokens (as do writes except public `POST /api/requests`). Django dashboard staff pages send the per-user `HEATSHIELD_API_TOKEN_<USERNAME>` when calling Flask. Dashboard UI access still requires membership in the `Heat Shield Staff` group.
 - **Data persistence** – Both services use SQLite databases (`heatshield.db` for Flask, `db.sqlite3` for Django). These are ignored in `.gitignore`.
 - **Port fallback** – If port 5000 is occupied by another application, `start.sh` automatically starts Flask on port 5001 and updates the Django API URL accordingly.
 - **Security (US19)** – User strings are trimmed; SQL injection is blocked by parameterised queries and enum validation. API JSON returns plain text (Django templates HTML-escape on render). Error messages are generic and never expose system internals or stack traces. Sensitive data can be encrypted at rest via `HEATSHIELD_ENCRYPTION_KEY`. Failed auth attempts, access denials, and rejected inputs are logged to `security_events.log` for audit purposes.
@@ -212,7 +222,9 @@ After running `python manage.py migrate`, visit `/accounts/register/` to create
 a public account, then sign in at `/accounts/login/`. The account page at
 `/accounts/` includes a Sign out button. Django validates the username and
 password and stores a password hash. Public registration grants no staff or
-admin permissions. Staff continue to sign in at `/login/`.
+admin permissions. Staff continue to sign in at `/login/`. The staff dashboard
+header includes a Sign out control that ends the session and returns to
+`/login/`.
 
 Run `python -m pytest tests/test_us24.py tests/test_us07c.py` to verify
 public authentication and staff access controls.
@@ -226,15 +238,21 @@ authorisation and audit logging for protected API operations.
 
 The following operations require an authorised staff account:
 
+- GET `/api/requests` and GET `/api/requests/<id>`
 - PATCH `/api/requests/<id>`
 - DELETE `/api/requests/<id>`
-- POST `/api/centres`
-- POST `/api/bookings`
+- GET/POST `/api/centres` and GET `/api/centres/<id>`
+- POST `/api/bookings` and GET `/api/bookings/<id>`
+- POST `/api/requests/<id>/triage` (AI draft generation)
+- PATCH `/api/triage-drafts/<id>` and approve/reject/abandon
 
 Supported roles are `staff` and `supervisor`.
 
 Requests without valid authentication return HTTP 401.
 Authenticated users without sufficient permissions receive HTTP 403.
+
+AI triage approve/reject is staff-only and writes an audit
+record with staff identity, action, resource and timestamp.
 
 ### Authentication Header
 
@@ -249,7 +267,8 @@ Access tokens must remain confidential and must never be
 committed to GitHub.
 
 Public support-request submission remains available through
-POST `/api/requests`.
+POST `/api/requests`, and requires a solved CAPTCHA from
+`GET /api/captcha` (`captcha_token` + `captcha_answer`).
 
 ### Audit Logging
 

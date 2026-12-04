@@ -57,6 +57,14 @@
 <body>
     <main class="container">
 
+        {% if user.is_authenticated %}
+        <form method="post" action="{% url 'dashboard:logout' %}" style="margin: 0 0 1rem;">
+            {% csrf_token %}
+            <button type="submit" style="padding: 8px 14px; background: #145a8d; color: white; border: none; border-radius: 6px; cursor: pointer;">
+                Sign out
+            </button>
+        </form>
+        {% endif %}
         <a class="back-link" href="{% url 'dashboard:index' %}">
             &larr; Back to Dashboard
         </a>
@@ -93,6 +101,9 @@
 
 <div class="field">
     <h2>Update Request Status</h2>
+    <p><a href="{% url 'dashboard:triage_review' support_request.id %}">Review triage or write a staff assessment</a></p>
+
+    <p><a href="{% url 'dashboard:duplicate_history' support_request.id %}">View linked submissions and bookings</a></p>
 
     {% if error_message %}
         <p role="alert" style="color: #a12020;">

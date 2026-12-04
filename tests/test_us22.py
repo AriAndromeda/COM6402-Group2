@@ -107,6 +107,11 @@ def test_repeat_get_refreshes_metrics_with_the_same_filters(staff_browser, flask
     assert [args[0] for args, _ in flask_get.call_args_list] == [
         f"{API_BASE}/requests", f"{API_BASE}/requests?status=new&priority=high&area=Bolton",
         f"{API_BASE}/centres", f"{API_BASE}/llm/status",
+    filtered_queue = (
+        f"{API_BASE}/requests?status=new&priority=high&area=Bolton&q=cooling"
+    )
+    assert [args[0] for args, _ in flask_get.call_args_list] == [
+        f"{API_BASE}/requests", filtered_queue, f"{API_BASE}/centres",
     ] * 2
 
 

@@ -159,6 +159,7 @@ class LlmAdapter:
             )
             result = self._mock_result(cleaned)
             result["fallback_reason"] = "rate_limit"
+            result["attempted_provider"] = self.config.provider
             result["text"] = FALLBACK_PREFIX + result["text"]
             return result
         except requests.Timeout:
@@ -166,6 +167,7 @@ class LlmAdapter:
             logger.warning("LLM provider timed out; switching to mock mode")
             result = self._mock_result(cleaned)
             result["fallback_reason"] = "timeout"
+            result["attempted_provider"] = self.config.provider
             result["text"] = FALLBACK_PREFIX + result["text"]
             return result
         except Exception as exc:  # noqa: BLE001 - adapter must never leak upstream detail
@@ -176,6 +178,7 @@ class LlmAdapter:
             )
             result = self._mock_result(cleaned)
             result["fallback_reason"] = "provider_error"
+            result["attempted_provider"] = self.config.provider
             result["text"] = FALLBACK_PREFIX + result["text"]
             return result
 

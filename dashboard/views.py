@@ -18,7 +18,10 @@ from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_http_methods, require_safe
+from django.views.decorators.http import require_http_methods, require_POST, require_safe
+
+
+from medical_advice_filter import DISCLAIMER, HEALTHCARE_REDIRECTS
 
 logger = logging.getLogger(__name__)
 ALLOWED_REQUEST_STATUSES = ("new", "in progress", "completed")
@@ -62,18 +65,49 @@ def public_home(request):
     return render(request, "dashboard/public_account.html")
 
 
-def _get_json(path):
-    """Fetch JSON from the Flask API, or return None on failure."""
+class FlaskApiAuthError(Exception):
+    """Flask rejected the dashboard staff token (HTTP 401/403)."""
+
+    def __init__(self, status_code):
+        self.status_code = status_code
+        super().__init__(f"Flask API returned HTTP {status_code}")
+
+
+def _get_json(path, *, token=None):
+    """Fetch JSON from the Flask API, or return None on failure.
+
+    Staff read routes require a Bearer token (GDPR / production).
+    Authentication failures raise ``FlaskApiAuthError`` so views can show
+    403 instead of a misleading 404.
+    """
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
         params = {"include": "first_started_at"} if path == "/requests" else None
-        resp = requests.get(f"{API_BASE}{path}", params=params, timeout=5)
+        resp = requests.get(
+            f"{API_BASE}{path}",
+            params=params,
+            headers=headers or None,
+            timeout=5,
+        )
         if resp.status_code == 200:
             return resp.json()
+        if resp.status_code in (401, 403):
+            logger.warning(
+                "Flask API denied %s%s (status %s)",
+                API_BASE,
+                path,
+                resp.status_code,
+            )
+            raise FlaskApiAuthError(resp.status_code)
+    except FlaskApiAuthError:
+        raise
     except (requests.RequestException, ValueError):
         logger.warning("Flask API unreachable at %s%s", API_BASE, path)
     return None
 
-def _requests_path(status="", priority="", area="", category=""):
+def _requests_path(status="", priority="", area="", category="", q=""):
     """Build /requests path with optional Flask filter query params (US07b)."""
     params = {}
     for key, value in (
@@ -81,6 +115,7 @@ def _requests_path(status="", priority="", area="", category=""):
         ("priority", priority),
         ("area", area),
         ("category", category),
+        ("q", q),
     ):
         if isinstance(value, str) and value.strip():
             params[key] = value.strip()
@@ -89,21 +124,8 @@ def _requests_path(status="", priority="", area="", category=""):
     return f"/requests?{urlencode(params)}"
 
 
-def _apply_search(requests_data, query):
-    """Filter requests whose description contains the search text (case-insensitive)."""
-    if not isinstance(query, str) or not query.strip():
-        return requests_data
-    needle = query.strip().lower()
-    return [
-        row
-        for row in requests_data
-        if needle in str(row.get("description", "")).lower()
-        or needle == str(row.get("id", ""))
-    ]
-
-
-def _get_request_list(path):
-    rows = _get_json(path)
+def _get_request_list(path, *, token=None):
+    rows = _get_json(path, token=token)
     if not isinstance(rows, list) or any(
         not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
         for row in rows
@@ -256,46 +278,59 @@ def index(request):
         for value in (status, priority, area, search_query)
     )
     # Metrics stay based on the full queue (US07a behaviour).
-    all_requests = _get_request_list("/requests")
-    demand = None if all_requests is None else _support_demand(all_requests)
-    now = timezone.now()
-    waiting_times = None if all_requests is None else _waiting_times(all_requests, now)
-    data_unavailable = demand is None or waiting_times is None
-    if all_requests is None:
-        all_requests = []
+    api_token = get_staff_api_token(request.user)
+    try:
+        all_requests = _get_request_list("/requests", token=api_token)
+        demand = None if all_requests is None else _support_demand(all_requests)
+        now = timezone.now()
+        waiting_times = (
+            None if all_requests is None else _waiting_times(all_requests, now)
+        )
+        data_unavailable = demand is None or waiting_times is None
+        if all_requests is None:
+            all_requests = []
 
-    # Queue: reuse the full list when no Flask filters are set (avoid a second fetch).
-    api_filters = any(
-        isinstance(value, str) and value.strip()
-        for value in (status, priority, area)
-    )
-    if api_filters:
-        queue_path = _requests_path(status=status, priority=priority, area=area)
-        requests_data = _get_request_list(queue_path)
-        if requests_data is None:
+        # Queue: reuse the full list when no Flask filters are set (avoid a
+        # second fetch). Free-text ``q`` is a Flask API filter.
+        api_filters = any(
+            isinstance(value, str) and value.strip()
+            for value in (status, priority, area, search_query)
+        )
+        if api_filters:
+            queue_path = _requests_path(
+                status=status, priority=priority, area=area, q=search_query
+            )
+            requests_data = _get_request_list(queue_path, token=api_token)
+            if requests_data is None:
+                data_unavailable = True
+                requests_data = []
+        else:
+            requests_data = list(all_requests)
+
+        # Count requests by status (from full dataset).
+        total_requests = len(all_requests)
+        new_count = sum(1 for r in all_requests if r.get("status") == "new")
+        in_progress_count = sum(
+            1 for r in all_requests if r.get("status") == "in progress"
+        )
+        completed_count = sum(
+            1 for r in all_requests if r.get("status") == "completed"
+        )
+        outstanding_count = new_count + in_progress_count
+
+        # Fetch cooling centres from Flask API (staff-only reads).
+        centres = _centre_occupancy(
+            _get_json("/centres", token=api_token)
+        )
+        centres_unavailable = centres is None
+        if centres_unavailable:
             data_unavailable = True
-            requests_data = []
-    else:
-        requests_data = list(all_requests)
+            centres = []
+    except FlaskApiAuthError as exc:
+        raise PermissionDenied(
+            "Staff API credentials were rejected by the support service."
+        ) from exc
 
-    # Optional free-text search is applied in-process after the API result.
-    requests_data = _apply_search(requests_data, search_query)
-
-    # Count requests by status (from full dataset).
-    total_requests = len(all_requests)
-    new_count = sum(1 for r in all_requests if r.get("status") == "new")
-    in_progress_count = sum(
-        1 for r in all_requests if r.get("status") == "in progress"
-    )
-    completed_count = sum(1 for r in all_requests if r.get("status") == "completed")
-    outstanding_count = new_count + in_progress_count
-
-    # Fetch cooling centres from Flask API.
-    centres = _centre_occupancy(_get_json("/centres"))
-    centres_unavailable = centres is None
-    if centres_unavailable:
-        data_unavailable = True
-        centres = []
 
     ai_status = _get_json("/llm/status")
     if not isinstance(ai_status, dict) or ai_status.get("mode") not in ("mock", "live"):
@@ -362,14 +397,281 @@ def get_staff_api_token(user):
         return None
 
     # Require canonical usernames to avoid ambiguous mappings.
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", user.username):
+    username = getattr(user, "username", None)
+    if not isinstance(username, str) or not re.fullmatch(
+        r"[a-z][a-z0-9_]{0,79}", username
+    ):
         return None
 
     variable_name = (
-        f"HEATSHIELD_API_TOKEN_{user.username.upper()}"
+        f"HEATSHIELD_API_TOKEN_{username.upper()}"
     )
 
     return os.environ.get(variable_name)
+
+
+TRIAGE_FIELDS = ("summary", "category", "priority", "rationale", "support_option")
+TRIAGE_CATEGORIES = ("welfare", "cooling", "practical-assistance", "medical")
+TRIAGE_PRIORITIES = ("low", "medium", "high", "critical")
+TRIAGE_LIMITATIONS = {
+    "external_calls_disabled": "External AI calls are disabled. Review this fallback before applying any decision.",
+    "rate_limit": "The provider rate limit was reached. A fallback was used.",
+    "timeout": "The AI provider timed out. A fallback was used.",
+    "provider_error": "The AI provider was unavailable. A fallback was used.",
+    "invalid_provider_response": "The provider response could not be validated. A rule-based fallback was used.",
+}
+
+
+def _triage_api(token, method, path, payload=None):
+    try:
+        response = requests.request(
+            method, f"{API_BASE}{path}", json=payload,
+            headers={"Authorization": f"Bearer {token}"}, timeout=15,
+        )
+        status = response.status_code
+        if status in (200, 201):
+            return response.json(), status, None
+        if status == 422:
+            blocked = response.json()
+            if (
+                isinstance(blocked, dict) and blocked.get("blocked") is True
+                and blocked.get("filter") == "medical_advice" and blocked.get("source") == "triage"
+            ):
+                # Use the trusted local guidance, never links supplied by an API response.
+                return {"disclaimer": DISCLAIMER, "redirects": HEALTHCARE_REDIRECTS}, 422, (
+                    "AI processing was blocked for this request. You can write a staff assessment."
+                )
+        if status == 409:
+            conflict = response.json()
+            if isinstance(conflict, dict) and conflict.get("code") == "request_review_stale":
+                return None, 409, "The confirmed request changed or has no recorded review version. Open the request and save a new assessment."
+        messages = {
+            400: "The assessment is invalid or incomplete. Review the required fields before applying it.",
+            403: "Staff API authorisation was rejected.",
+            404: "The request or draft could not be found.",
+            409: "The draft changed or is no longer open. Review the latest version before trying again.",
+            422: "AI processing was blocked for this request. You can write a staff assessment.",
+        }
+        if status == 401:
+            status = 403
+        return None, status, messages.get(status, "The triage service is unavailable. Try again when it is available.")
+    except (requests.RequestException, ValueError):
+        logger.warning("Unable to read the triage API response")
+        return None, 503, "The triage service is unavailable. Try again when it is available."
+
+
+def _valid_triage_listing(drafts, request_id):
+    if not isinstance(drafts, list):
+        return False
+    ids = set()
+    for draft in drafts:
+        if (
+            not isinstance(draft, dict)
+            or type(draft.get("id")) is not int or draft["id"] <= 0 or draft["id"] in ids
+            or type(draft.get("revision")) is not int or draft["revision"] < 0
+            or draft.get("request_id", request_id) != request_id
+            or type(draft.get("request_review_current", True)) is not bool
+            or draft.get("original_snapshot_state") not in (None, "available", "missing", "unreadable")
+            or draft.get("status") not in ("pending_review", "approved", "rejected", "abandoned")
+        ):
+            return False
+        ids.add(draft["id"])
+        original = draft.get("original_recommendation")
+        if original is not None and (
+            not isinstance(original, dict)
+            or not isinstance(original.get("fallback_reason"), (str, type(None)))
+            or not isinstance(original.get("missing_fields", []), list)
+            or any(not isinstance(field, str) for field in original.get("missing_fields", []))
+        ):
+            return False
+    return True
+
+
+def _triage_action(request, request_id, drafts, token):
+    action = request.POST.get("action")
+    root = f"/requests/{request_id}/triage"
+    fields = {field: request.POST.get(field, "") for field in TRIAGE_FIELDS}
+    if action == "generate":
+        return _triage_api(token, "POST", root)
+    if action == "manual":
+        return _triage_api(token, "POST", f"{root}/assessments", fields)
+    draft = next((row for row in drafts if str(row["id"]) == request.POST.get("draft_id")), None)
+    if draft is None or action not in ("save", "approve", "reject", "abandon"):
+        return None, 400, "Select a valid draft and review action."
+    if request.POST.get("revision") != str(draft["revision"]):
+        return None, 409, "The draft changed. Review the latest version before trying again."
+    payload = {"revision": draft["revision"]}
+    path = f"/triage-drafts/{draft['id']}"
+    if action == "save":
+        payload.update(fields)
+        if request.POST.get("info_confirmed") == "on":
+            payload.update(incomplete=False, missing_fields=[])
+        return _triage_api(token, "PATCH", path, payload)
+    return _triage_api(token, "POST", f"{path}/{action}", payload)
+
+def _duplicate_staff_token(user):
+    if not user.is_active or not user.groups.filter(name="Heat Shield Staff").exists():
+        raise PermissionDenied("You are not authorised to review duplicate requests.")
+    return get_staff_api_token(user)
+
+
+DUPLICATE_API_UNAVAILABLE = "The duplicate review service is unavailable."
+
+
+def _duplicate_api(token, path, payload=None):
+    if not token:
+        return None, "Staff API authorisation is unavailable.", 503
+    try:
+        url = f"{API_BASE}{path}"
+        headers = {"Authorization": f"Bearer {token}"}
+        response = (requests.get(url, headers=headers, timeout=5) if payload is None
+                    else requests.post(url, headers=headers, json=payload, timeout=5))
+        if response.status_code == 200:
+            return response.json(), None, 200
+        if response.status_code in (400, 404, 409):
+            error = response.json().get("error")
+            if isinstance(error, str):
+                return None, error, response.status_code
+        if response.status_code in (401, 403):
+            return None, "Staff API authorisation was rejected.", 403
+    except (requests.RequestException, ValueError, AttributeError):
+        logger.warning("Duplicate review API request failed")
+    return None, DUPLICATE_API_UNAVAILABLE, 503
+
+
+def _duplicate_has_id(row, key="id"):
+    return isinstance(row, dict) and type(row.get(key)) is int and row[key] > 0
+
+
+def _valid_duplicate_submissions(rows):
+    return isinstance(rows, list) and all(
+        _duplicate_has_id(row)
+        and isinstance(row.get("bookings", []), list)
+        and all(_duplicate_has_id(booking) for booking in row.get("bookings", []))
+        for row in rows
+    )
+
+
+def _valid_duplicate_queue(queue):
+    return isinstance(queue, list) and all(
+        _duplicate_has_id(flag)
+        and _valid_duplicate_submissions(flag.get("requests"))
+        and all(_valid_duplicate_submissions(row.get("originals", [])) for row in flag["requests"])
+        for flag in queue
+    )
+
+
+def _duplicate_history_data(token, request_id):
+    history, error, status = _duplicate_api(token, f"/requests/{request_id}/duplicate-history")
+    if status == 200 and (
+        not _duplicate_has_id(history, "canonical_id")
+        or not _valid_duplicate_submissions(history.get("requests"))
+    ):
+        return None, DUPLICATE_API_UNAVAILABLE, 503
+    return history, error, status
+
+
+@never_cache
+@login_required
+@require_http_methods(["GET", "HEAD", "POST"])
+def triage_review(request, request_id):
+    if not request.user.is_active or not request.user.groups.filter(name="Heat Shield Staff").exists():
+        raise PermissionDenied("You are not authorised to review triage assessments.")
+    token = get_staff_api_token(request.user)
+    drafts, error, status = [], None, 200
+    medical_block = None
+    request_retired = False
+    if token is None:
+        error, status = "Staff API authorisation is unavailable.", 503
+    else:
+        listing, status, error = _triage_api(token, "GET", f"/requests/{request_id}/triage/drafts")
+        drafts = listing.get("drafts") if isinstance(listing, dict) else None
+        if error is None and (
+            not _valid_triage_listing(drafts, request_id)
+            or listing.get("request_id", request_id) != request_id
+            or type(listing.get("request_retired", False)) is not bool
+        ):
+            drafts, status, error = [], 503, "The triage service returned an unavailable draft list."
+        if error is None:
+            request_retired = listing.get("request_retired", False)
+        if error is None and request.method == "POST":
+            result, status, error = _triage_action(request, request_id, drafts, token)
+            if status == 422 and request.POST.get("action") == "generate":
+                medical_block = result
+            if error is None:
+                return redirect("dashboard:triage_review", request_id=request_id)
+    for draft in drafts or []:
+        original = draft.get("original_recommendation") or {}
+        draft["limitation"] = TRIAGE_LIMITATIONS.get(original.get("fallback_reason"))
+        draft["status_label"] = draft["status"].replace("_", " ")
+    return render(request, "dashboard/triage_review.html", {
+        "request_id": request_id, "drafts": drafts or [], "error": error,
+        "categories": TRIAGE_CATEGORIES, "priorities": TRIAGE_PRIORITIES,
+        "medical_block": medical_block, "request_retired": request_retired,
+    }, status=status)
+
+
+@never_cache
+@login_required
+@require_http_methods(["GET", "HEAD", "POST"])
+def duplicates(request):
+    token = _duplicate_staff_token(request.user)
+    error, status = None, 200
+    if request.method == "POST":
+        action = request.POST.get("decision")
+        try:
+            flag_id = int(request.POST.get("flag_id", ""))
+            if flag_id < 1 or action not in ("accept", "reject"):
+                raise ValueError
+            payload = ({"canonical_id": int(request.POST.get("canonical_id", "")),
+                        "review_token": request.POST.get("review_token")}
+                       if action == "accept" else {"reason": request.POST.get("reason")})
+        except ValueError:
+            error, status = "Select a valid duplicate review action and request.", 400
+        else:
+            decision, error, status = _duplicate_api(token, f"/duplicate-flags/{flag_id}/{action}", payload)
+            if status == 200:
+                if action == "reject":
+                    return redirect("dashboard:duplicates")
+                if _duplicate_has_id(decision, "canonical_id") and decision["canonical_id"] == payload["canonical_id"]:
+                    return redirect("dashboard:duplicate_history", request_id=decision["canonical_id"])
+                error, status = DUPLICATE_API_UNAVAILABLE, 503
+    queue, queue_error, queue_status = _duplicate_api(token, "/duplicate-flags")
+    if queue_status == 200 and not _valid_duplicate_queue(queue):
+        queue, queue_error, queue_status = [], DUPLICATE_API_UNAVAILABLE, 503
+    return render(request, "dashboard/duplicates.html", {
+        "flags": queue or [],
+        "error": error or queue_error,
+    }, status=status if error else queue_status)
+
+
+@never_cache
+@login_required
+@require_safe
+def duplicate_history(request, request_id):
+    token = _duplicate_staff_token(request.user)
+    history, error, status = _duplicate_history_data(token, request_id)
+    return render(request, "dashboard/duplicate_history.html", {
+        "history": history, "error": error,
+    }, status=status)
+
+
+@never_cache
+@login_required
+@require_POST
+def cancel_duplicate_booking(request, request_id, booking_id):
+    token = _duplicate_staff_token(request.user)
+    _, error, status = _duplicate_api(
+        token, f"/requests/{request_id}/duplicate-history/bookings/{booking_id}/cancel",
+        {"reason": request.POST.get("reason")},
+    )
+    if status == 200:
+        return redirect("dashboard:duplicate_history", request_id=request_id)
+    history, _, _ = _duplicate_history_data(token, request_id)
+    return render(request, "dashboard/duplicate_history.html", {
+        "history": history, "error": error,
+    }, status=status)
+
 
 def update_request_status(user, request_id, new_status):
     """Update a support request through the authenticated Flask API."""
@@ -405,6 +707,8 @@ def update_request_status(user, request_id, new_status):
 
     if response.status_code == 400:
         return False, "The requested status was rejected."
+    if response.status_code == 409:
+        return False, "This request is no longer active. Use its linked submission history to find the active request."
 
     return False, "Unable to update the request."
 
@@ -439,7 +743,15 @@ def request_detail(request, request_id):
 
         error_message = message
 
-    support_request = _get_json(f"/requests/{request_id}")
+    try:
+        support_request = _get_json(
+            f"/requests/{request_id}",
+            token=get_staff_api_token(request.user),
+        )
+    except FlaskApiAuthError as exc:
+        raise PermissionDenied(
+            "Staff API credentials were rejected by the support service."
+        ) from exc
 
     if not isinstance(support_request, dict):
         raise Http404("Support request not found")
