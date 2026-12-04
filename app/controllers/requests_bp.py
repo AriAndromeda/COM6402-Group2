@@ -15,8 +15,11 @@ import app
 from app.controllers.duplicates_bp import _duplicate_error, _flag_duplicates, _valid_requester_name
 from app.database import db
 from app.models.audit_log import AuditLog
+from app.models.booking import Booking
+from app.models.cooling_centre import CoolingCentre
 from app.models.duplicate_flag import DuplicateFlag
 from app.models.support_request import SupportRequest, _lock_active_request
+from app.models.triage_draft import TriageDraft
 from app.utils.auth import require_staff
 from app.utils.captcha import captcha_is_required, verify_captcha
 from app.utils.security import log_security_event, sanitize_input
@@ -112,6 +115,10 @@ def create_request():
         return jsonify({"error": "Cannot set first_started_at"}), 400
     if "merged_into_id" in data:
         return jsonify({"error": "Cannot set merged_into_id"}), 400
+    # Public create must not self-assign workflow state (staff use PATCH).
+    if "status" in data:
+        log_security_event("REJECTED_INPUT", "Public create attempted to set status")
+        return jsonify({"error": "Cannot set status"}), 400
 
     captcha_token = data.get("captcha_token")
     captcha_answer = data.get("captcha_answer")
@@ -145,10 +152,8 @@ def create_request():
         log_security_event("REJECTED_INPUT", "Invalid category value")
         return jsonify({"error": err}), 400
 
-    # Validate optional enumerated fields with sensible defaults.
+    # Optional priority hint; status always starts as new for public create.
     priority_raw = data.get("priority")
-    status_raw = data.get("status")
-
     if isinstance(priority_raw, str) and priority_raw.strip():
         priority_clean, err = validate_enum(
             priority_raw, "priority", ALLOWED_PRIORITIES
@@ -159,13 +164,7 @@ def create_request():
     else:
         priority_clean = "medium"
 
-    if isinstance(status_raw, str) and status_raw.strip():
-        status_clean, err = validate_enum(status_raw, "status", ALLOWED_STATUSES)
-        if err:
-            log_security_event("REJECTED_INPUT", "Invalid status value")
-            return jsonify({"error": err}), 400
-    else:
-        status_clean = "new"
+    status_clean = "new"
 
     # Issue #2: enforce column length limits at the API boundary.
     desc_raw = data["description"].strip()
@@ -330,6 +329,41 @@ def delete_request(request_id):
 
     # Preserve the request ID before deletion
     deleted_request_id = record.id
+
+    # Triage drafts are not retained after delete. Leaving them behind lets
+    # SQLite reuse the request id and attach an old draft to a new request.
+    for draft in db.session.scalars(
+        db.select(TriageDraft).where(TriageDraft.request_id == deleted_request_id)
+    ).all():
+        db.session.delete(draft)
+
+    # Release confirmed bookings back to centre capacity, then remove them so
+    # deletes do not leave orphan allocations.
+    bookings = db.session.scalars(
+        db.select(Booking).where(Booking.request_id == deleted_request_id)
+    ).all()
+    for booking in bookings:
+        if (booking.status or "").lower() == "confirmed":
+            released = db.session.execute(
+                update(CoolingCentre)
+                .where(
+                    CoolingCentre.id == booking.centre_id,
+                    CoolingCentre.spaces_available >= 0,
+                    CoolingCentre.spaces_available + booking.spaces_required
+                    <= CoolingCentre.capacity,
+                )
+                .values(
+                    spaces_available=(
+                        CoolingCentre.spaces_available + booking.spaces_required
+                    )
+                )
+            )
+            if released.rowcount != 1:
+                db.session.rollback()
+                return jsonify({
+                    "error": "Centre capacity is inconsistent. Request was not deleted"
+                }), 409
+        db.session.delete(booking)
 
     # Delete the support request
     db.session.delete(record)

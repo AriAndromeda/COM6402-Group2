@@ -226,6 +226,12 @@ admin permissions. Staff continue to sign in at `/login/`. The staff dashboard
 header includes a Sign out control that ends the session and returns to
 `/login/`.
 
+Staff dashboard access also requires membership in the Django group
+`Heat Shield Staff` and a matching env token
+`HEATSHIELD_API_TOKEN_<USERNAME>` (same secret Flask uses for that staff
+user). Without those, the UI shows a clear access-denied page with Sign out
+instead of a blank 403.
+
 Run `python -m pytest tests/test_us24.py tests/test_us07c.py` to verify
 public authentication and staff access controls.
 

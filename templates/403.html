@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Access denied | Heat Shield</title>
+    <style>
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font: 1rem Arial, sans-serif;
+            color: #243047;
+            background: #f4f6f9;
+        }
+        main {
+            width: min(90%, 28rem);
+            padding: 1.75rem;
+            border-radius: 0.75rem;
+            background: #fff;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+        }
+        h1 { margin-top: 0; color: #a12020; font-size: 1.35rem; }
+        p { line-height: 1.45; }
+        a { color: #145a8d; }
+        button {
+            margin-top: 0.75rem;
+            padding: 0.7rem 1rem;
+            background: #145a8d;
+            color: #fff;
+            border: 0;
+            border-radius: 0.375rem;
+            cursor: pointer;
+        }
+        .actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-top: 1rem; }
+    </style>
+</head>
+<body>
+    <main role="alert">
+        <h1>Access denied</h1>
+        <p>
+            {% if exception %}{{ exception }}{% else %}
+            You are signed in, but this account is not authorised for that Heat Shield page.
+            {% endif %}
+        </p>
+        <p>
+            Staff use the staff sign-in page and must be in the
+            <strong>Heat Shield Staff</strong> group with a matching
+            <code>HEATSHIELD_API_TOKEN_&lt;USERNAME&gt;</code> env var.
+            Public accounts stay on the account page only.
+        </p>
+        <div class="actions">
+            <a href="{% url 'dashboard:public_home' %}">Public account page</a>
+            <a href="{% url 'dashboard:login' %}">Staff sign in</a>
+            {% if user.is_authenticated %}
+            <form method="post" action="{% url 'dashboard:logout' %}">
+                {% csrf_token %}
+                <button type="submit">Sign out</button>
+            </form>
+            {% endif %}
+        </div>
+    </main>
+</body>
+</html>

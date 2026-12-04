@@ -82,9 +82,7 @@ components:
         priority:
           type: string
           enum: [low, medium, high, critical]
-        status:
-          type: string
-          enum: [new, in progress, completed]
+          description: Optional priority hint (default medium). Status always starts as new.
         captcha_token:
           type: string
           maxLength: 512

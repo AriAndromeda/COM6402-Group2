@@ -167,9 +167,13 @@ def get_port():
 
 
 if __name__ == "__main__":
-    # Create the table if it does not already exist.
-    with app.app_context():
-        db.create_all()
+    # Create missing tables and apply in-place SQLite upgrades (US12 / US08c).
+    # Do not serve if the shared schema upgrade fails.
+    try:
+        with app.app_context():
+            init_db()
+    except Exception as exc:  # noqa: BLE001 — startup must not continue on schema failure
+        raise SystemExit(f"Flask schema upgrade failed: {exc}") from exc
 
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
     app.run(debug=debug_mode, host="127.0.0.1", port=get_port())

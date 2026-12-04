@@ -62,6 +62,9 @@ def register(request):
 
 @login_required(login_url="dashboard:public_login")
 def public_home(request):
+    # Staff who used the public login still need a route into the dashboard.
+    if request.user.groups.filter(name="Heat Shield Staff").exists():
+        return redirect("dashboard:index")
     return render(request, "dashboard/public_account.html")
 
 
@@ -73,12 +76,21 @@ class FlaskApiAuthError(Exception):
         super().__init__(f"Flask API returned HTTP {status_code}")
 
 
+class FlaskApiNotFound(Exception):
+    """Flask reported that the requested resource does not exist (HTTP 404)."""
+
+
+class FlaskApiUnavailable(Exception):
+    """Flask was unreachable, timed out, or returned a server error."""
+
+
 def _get_json(path, *, token=None):
-    """Fetch JSON from the Flask API, or return None on failure.
+    """Fetch JSON from the Flask API.
 
     Staff read routes require a Bearer token (GDPR / production).
     Authentication failures raise ``FlaskApiAuthError`` so views can show
-    403 instead of a misleading 404.
+    403 instead of a misleading 404. Missing resources raise
+    ``FlaskApiNotFound``. Upstream outages raise ``FlaskApiUnavailable``.
     """
     headers = {}
     if token:
@@ -101,11 +113,26 @@ def _get_json(path, *, token=None):
                 resp.status_code,
             )
             raise FlaskApiAuthError(resp.status_code)
-    except FlaskApiAuthError:
+        if resp.status_code == 404:
+            raise FlaskApiNotFound(
+                f"Flask API resource not found at {API_BASE}{path}"
+            )
+        logger.warning(
+            "Flask API unavailable at %s%s (status %s)",
+            API_BASE,
+            path,
+            resp.status_code,
+        )
+        raise FlaskApiUnavailable(
+            f"Flask API returned HTTP {resp.status_code} for {path}"
+        )
+    except (FlaskApiAuthError, FlaskApiNotFound, FlaskApiUnavailable):
         raise
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, ValueError) as exc:
         logger.warning("Flask API unreachable at %s%s", API_BASE, path)
-    return None
+        raise FlaskApiUnavailable(
+            f"Flask API unreachable at {API_BASE}{path}"
+        ) from exc
 
 def _requests_path(status="", priority="", area="", category="", q=""):
     """Build /requests path with optional Flask filter query params (US07b)."""
@@ -125,7 +152,10 @@ def _requests_path(status="", priority="", area="", category="", q=""):
 
 
 def _get_request_list(path, *, token=None):
-    rows = _get_json(path, token=token)
+    try:
+        rows = _get_json(path, token=token)
+    except (FlaskApiNotFound, FlaskApiUnavailable):
+        return None
     if not isinstance(rows, list) or any(
         not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1
         for row in rows
@@ -319,14 +349,21 @@ def index(request):
         outstanding_count = new_count + in_progress_count
 
         # Fetch cooling centres from Flask API (staff-only reads).
-        centres = _centre_occupancy(
-            _get_json("/centres", token=api_token)
-        )
+        try:
+            centres = _centre_occupancy(
+                _get_json("/centres", token=api_token)
+            )
+        except (FlaskApiNotFound, FlaskApiUnavailable):
+            centres = None
         centres_unavailable = centres is None
         if centres_unavailable:
             data_unavailable = True
             centres = []
-        ai_status = _get_json("/llm/status", token=api_token)
+        try:
+            ai_status = _get_json("/llm/status", token=api_token)
+        except (FlaskApiNotFound, FlaskApiUnavailable):
+            # Dashboard stays up when AI status cannot be checked.
+            ai_status = None
     except FlaskApiAuthError as exc:
         raise PermissionDenied(
             "Staff API credentials were rejected by the support service."
@@ -712,7 +749,9 @@ def update_request_status(user, request_id, new_status):
     return False, "Unable to update the request."
 
 
+@never_cache
 @login_required
+@require_http_methods(["GET", "HEAD", "POST"])
 def request_detail(request, request_id):
     """Display and update a support request for authorised staff."""
 
@@ -724,6 +763,8 @@ def request_detail(request, request_id):
         )
 
     error_message = None
+    service_unavailable = False
+    response_status = 200
 
     if request.method == "POST":
         new_status = request.POST.get("status", "").strip()
@@ -751,18 +792,32 @@ def request_detail(request, request_id):
         raise PermissionDenied(
             "Staff API credentials were rejected by the support service."
         ) from exc
-
-    if not isinstance(support_request, dict):
-        raise Http404("Support request not found")
+    except FlaskApiNotFound as exc:
+        raise Http404("Support request not found") from exc
+    except FlaskApiUnavailable:
+        # Upstream outage / timeout / 5xx — distinct from a missing request.
+        service_unavailable = True
+        response_status = 503
+        support_request = {"id": request_id}
+        if error_message is None:
+            error_message = (
+                "The support service is temporarily unavailable. "
+                "Refresh to try again."
+            )
+    else:
+        if not isinstance(support_request, dict):
+            raise Http404("Support request not found")
 
     context = {
         "support_request": support_request,
         "allowed_statuses": ALLOWED_REQUEST_STATUSES,
         "error_message": error_message,
+        "service_unavailable": service_unavailable,
     }
 
     return render(
         request,
         "dashboard/request_detail.html",
         context,
+        status=response_status,
     )

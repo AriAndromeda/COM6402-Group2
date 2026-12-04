@@ -72,6 +72,12 @@
         <div class="card">
             <h1>Support Request #{{ support_request.id }}</h1>
 
+            {% if service_unavailable %}
+            <p role="alert" style="color: #a12020;">
+                {{ error_message }}
+            </p>
+            {% else %}
+
             <div class="field">
                 <strong>Description</strong>
                 {{ support_request.description }}
@@ -153,6 +159,7 @@
                 <strong>Last Updated</strong>
                 {{ support_request.updated_at }}
             </div>
+            {% endif %}
 
         </div>
     </main>

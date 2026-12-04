@@ -11,6 +11,8 @@ from django.urls import reverse
 
 from dashboard.views import (
     FlaskApiAuthError,
+    FlaskApiNotFound,
+    FlaskApiUnavailable,
     _get_json,
     get_staff_api_token,
     index,
@@ -259,11 +261,44 @@ class US07cRequestDetailTests(TestCase):
     def test_missing_request_returns_404(self, mock_get):
         self.user.groups.add(self.group)
         self.client.force_login(self.user)
-        mock_get.return_value = []
+        mock_get.side_effect = FlaskApiNotFound("missing")
 
         response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 404)
+
+    @patch("dashboard.views._get_json")
+    def test_flask_unavailable_returns_503_not_404(self, mock_get):
+        """Upstream outages are 503 with a clear message, not a missing-request 404."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        mock_get.side_effect = FlaskApiUnavailable("down")
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertContains(response, "Support Request #1", status_code=503)
+        self.assertContains(response, "temporarily unavailable", status_code=503)
+        self.assertNotContains(response, "Update Request Status", status_code=503)
+        self.assertEqual(response["Cache-Control"], "max-age=0, no-cache, no-store, must-revalidate, private")
+
+    @patch("dashboard.views._get_json")
+    @patch("dashboard.views.update_request_status")
+    def test_flask_unavailable_after_failed_status_update_keeps_error(
+        self, mock_update, mock_get
+    ):
+        """POST failures still surface when the follow-up GET cannot reach Flask."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        mock_update.return_value = (False, "Invalid request status.")
+        mock_get.side_effect = FlaskApiUnavailable("down")
+
+        response = self.client.post(self.url, {"status": "invalid"})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertContains(response, "Invalid request status.", status_code=503)
+        self.assertContains(response, "Support Request #1", status_code=503)
+        self.assertNotContains(response, "Update Request Status", status_code=503)
 
     @patch("dashboard.views._get_json")
     def test_flask_auth_failure_returns_403_not_404(self, mock_get):
@@ -275,6 +310,17 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 403)
+
+    def test_unauthorised_request_detail_shows_access_denied_with_sign_out(self):
+        """Non-staff users hitting request detail get the friendly 403 escape hatch."""
+        self.client.force_login(self.user)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertContains(response, "Access denied", status_code=403)
+        self.assertContains(response, "Sign out", status_code=403)
+        self.assertContains(response, 'action="/logout/"', status_code=403)
 
     @patch("dashboard.views._get_json")
     @patch("dashboard.views.update_request_status")
@@ -377,6 +423,9 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get("/")
 
         self.assertEqual(response.status_code, 403)
+        self.assertContains(response, "Access denied", status_code=403)
+        self.assertContains(response, "Sign out", status_code=403)
+        self.assertContains(response, 'action="/logout/"', status_code=403)
 
     @patch("dashboard.views._get_json")
     def test_authorised_staff_can_access_dashboard(self, mock_get):
@@ -590,10 +639,22 @@ class TestFlaskReadAuthHelpers(TestCase):
         self.assertIn("denied", mock_logger.warning.call_args.args[0])
 
     @patch("dashboard.views.requests.get")
-    def test_get_json_returns_none_for_missing_resource(self, mock_get):
+    def test_get_json_raises_not_found_for_missing_resource(self, mock_get):
         mock_get.return_value = Mock(status_code=404)
 
-        self.assertIsNone(_get_json("/requests/999", token="staff-token"))
+        with self.assertRaises(FlaskApiNotFound):
+            _get_json("/requests/999", token="staff-token")
+
+    @patch("dashboard.views.logger")
+    @patch("dashboard.views.requests.get")
+    def test_get_json_raises_unavailable_for_upstream_errors(self, mock_get, mock_logger):
+        mock_get.return_value = Mock(status_code=503)
+
+        with self.assertRaises(FlaskApiUnavailable):
+            _get_json("/requests/1", token="staff-token")
+
+        mock_logger.warning.assert_called_once()
+        self.assertIn("unavailable", mock_logger.warning.call_args.args[0])
 
     @patch("dashboard.views._get_json")
     def test_dashboard_index_auth_failure_returns_403(self, mock_get):

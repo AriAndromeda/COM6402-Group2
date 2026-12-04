@@ -81,6 +81,34 @@ def test_signed_in_user_cannot_register_another_account(client, django_user_mode
     assert client.session["_auth_user_id"] == str(user.pk)
 
 
+def test_staff_public_home_redirects_to_dashboard(client, django_user_model):
+    staff = django_user_model.objects.create_user("staff_resident", password=PASSWORD)
+    staff.groups.add(Group.objects.create(name="Heat Shield Staff"))
+    client.force_login(staff)
+
+    response = client.get(reverse("dashboard:public_home"))
+    assert response.status_code == 302
+    assert response.url == reverse("dashboard:index")
+
+
+def test_signed_in_users_are_redirected_away_from_login_pages(client, django_user_model):
+    """Already-authenticated visitors should not hit login dead-ends again."""
+    public_user = django_user_model.objects.create_user("signed_in_resident", password=PASSWORD)
+    client.force_login(public_user)
+
+    public_login = client.get(reverse("dashboard:public_login"))
+    assert public_login.status_code == 302
+    assert public_login.url == reverse("dashboard:public_home")
+
+    staff = django_user_model.objects.create_user("signed_in_staff", password=PASSWORD)
+    staff.groups.add(Group.objects.create(name="Heat Shield Staff"))
+    client.force_login(staff)
+
+    staff_login = client.get(reverse("dashboard:login"))
+    assert staff_login.status_code == 302
+    assert staff_login.url == "/"
+
+
 def test_username_taken_after_validation_is_rejected(client, django_user_model, monkeypatch):
     validate = UserCreationForm.is_valid
 

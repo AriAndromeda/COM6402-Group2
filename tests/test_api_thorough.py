@@ -76,6 +76,7 @@ def test_openapi_yaml_exists_and_parses():
     assert "requester_name" not in response_schema.get("properties", {})
     assert "captcha_token" in create_schema["properties"]
     assert "captcha_answer" in create_schema["properties"]
+    assert "status" not in create_schema["properties"]
     assert "captcha_token" in create_schema["required"]
     assert "captcha_answer" in create_schema["required"]
     assert "CaptchaChallenge" in document["components"]["schemas"]

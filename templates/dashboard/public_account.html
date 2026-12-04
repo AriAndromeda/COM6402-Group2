@@ -37,6 +37,8 @@
         {% else %}
             <h1>Your Heat Shield account</h1>
             <p>Signed in as {{ user.get_username }}.</p>
+            <p>This is your public account page. The staff operations dashboard is separate and requires a staff login.</p>
+            <p><a href="{% url 'dashboard:login' %}">Staff sign in</a></p>
             <form method="post" action="{% url 'dashboard:public_logout' %}">
                 {% csrf_token %}
                 <button type="submit">Sign out</button>
