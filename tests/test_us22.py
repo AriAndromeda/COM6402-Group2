@@ -58,7 +58,7 @@ def test_staff_dashboard_exposes_configured_auto_refresh(staff_browser, flask_ge
     assert b"dashboard/refresh.js" in response.content
     assert b"Pause auto-refresh" in response.content
     assert "no-store" in response.headers["Cache-Control"]
-    assert flask_get.call_count == 2
+    assert flask_get.call_count == 3
 
 
 @pytest.mark.parametrize("invalid", ["invalid", "0", -5, 3601, 10.5, None, True])
@@ -81,8 +81,10 @@ def test_repeat_get_refreshes_metrics_with_the_same_filters(staff_browser, flask
 
     flask_get.side_effect = [
         api_response([first, other]), api_response([first, other]), api_response([centre]),
+        api_response({"mode": "mock", "availability": "not_configured"}),
         api_response([first, second, other]), api_response([first, second, other]),
         api_response([{**centre, "spaces_available": 5}]),
+        api_response({"mode": "live", "availability": "available"}),
     ]
     filters = {"status": "new", "priority": "high", "area": "Bolton", "q": "cooling"}
     url = reverse("dashboard:index")
@@ -100,13 +102,16 @@ def test_repeat_get_refreshes_metrics_with_the_same_filters(staff_browser, flask
     assert b'value="Bolton"' in refreshed.content
     assert b'value="high" selected' in refreshed.content
     assert b'value="new" selected' in refreshed.content
+    assert b"AI assistance is not configured for live use" in initial.content
+    assert b'id="dashboard-ai-status" class="ai-status-notice" role="alert" hidden' in refreshed.content
     assert [args[0] for args, _ in flask_get.call_args_list] == [
-        f"{API_BASE}/requests", f"{API_BASE}/requests?status=new&priority=high&area=Bolton", f"{API_BASE}/centres",
+        f"{API_BASE}/requests", f"{API_BASE}/requests?status=new&priority=high&area=Bolton",
+        f"{API_BASE}/centres", f"{API_BASE}/llm/status",
     ] * 2
 
 
 def test_unavailable_api_data_is_flagged_for_refresh(staff_browser, flask_get):
-    flask_get.side_effect = [Mock(status_code=503), requests.Timeout()]
+    flask_get.side_effect = [Mock(status_code=503), requests.Timeout(), Mock(status_code=503)]
 
     response = staff_browser.get(reverse("dashboard:index"))
 
@@ -114,11 +119,29 @@ def test_unavailable_api_data_is_flagged_for_refresh(staff_browser, flask_get):
     assert b'data-refresh-ready="false"' in response.content
     assert b"Some dashboard data is unavailable" in response.content
     assert b"Last updated" not in response.content
+    assert b"AI status cannot be checked" in response.content
+
+
+def test_dashboard_notifies_staff_after_live_ai_failure(staff_browser, flask_get):
+    def api_response(payload):
+        return Mock(status_code=200, **{"json.return_value": payload})
+
+    flask_get.side_effect = [
+        api_response([]),
+        api_response([]),
+        api_response({"mode": "live", "availability": "unavailable"}),
+    ]
+
+    response = staff_browser.get(reverse("dashboard:index"))
+
+    assert response.status_code == 200
+    assert b"The most recent live AI request failed" in response.content
+    assert b"Staff bookings continue manually" in response.content
 
 
 def test_failed_filtered_queue_is_not_reported_as_a_successful_refresh(staff_browser, flask_get):
     successful = flask_get.return_value
-    flask_get.side_effect = [successful, Mock(status_code=503), successful]
+    flask_get.side_effect = [successful, Mock(status_code=503), successful, successful]
 
     response = staff_browser.get(reverse("dashboard:index"), {"status": "new"})
 

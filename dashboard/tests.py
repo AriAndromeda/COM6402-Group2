@@ -553,6 +553,7 @@ class TestUs07bSearchableQueue:
         mock_get.side_effect = [
             self.sample_requests,  # metrics + queue
             [],  # centres
+            {"mode": "live"},  # AI configuration status
         ]
 
         response = self.render_as_staff(self.factory.get("/", data={"q": "water"}))
@@ -595,6 +596,7 @@ class TestUs07bSearchableQueue:
             self.sample_requests,  # metrics (unfiltered)
             [self.sample_requests[0], self.sample_requests[2]],  # filtered queue
             [],  # centres
+            {"mode": "live"},  # AI configuration status
         ]
 
         request = self.factory.get(
@@ -614,6 +616,7 @@ class TestUs07bSearchableQueue:
             self.sample_requests,
             [],  # filtered queue empty
             [],  # centres
+            {"mode": "live"},  # AI configuration status
         ]
 
         request = self.factory.get("/", data={"status": "completed", "area": "Liverpool"})
