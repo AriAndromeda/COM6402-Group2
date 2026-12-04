@@ -1,0 +1,14 @@
+{% extends "dashboard/duplicate_base.html" %}
+{% block title %}Request history{% endblock %}
+{% block content %}
+<h1>Linked submissions and bookings</h1>
+{% if history %}
+    <p>Active request <a href="{% url 'dashboard:request_detail' history.canonical_id %}">{{ history.canonical_id }}</a></p>
+    {% if history.requests|length > 1 %}
+        <p>Confirm which reservation is redundant before releasing it. The last confirmed reservation is retained.</p>
+    {% endif %}
+    {% for submission in history.requests %}
+        <article>{% include "dashboard/duplicate_submission.html" with allow_cancellation=True %}</article>
+    {% endfor %}
+{% endif %}
+{% endblock %}

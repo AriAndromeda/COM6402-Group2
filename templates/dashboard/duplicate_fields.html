@@ -1,0 +1,11 @@
+<dl>
+    <dt>Name</dt><dd>{{ submission.requester_name|default_if_none:"Unavailable" }}</dd>
+    <dt>Area</dt><dd>{{ submission.area }}</dd>
+    <dt>Category</dt><dd>{{ submission.category }}</dd>
+    <dt>Priority</dt><dd>{{ submission.priority }}</dd>
+    <dt>Status</dt><dd>{{ submission.status }}</dd>
+    <dt>Created</dt><dd>{{ submission.created_at }}</dd>
+    <dt>Updated</dt><dd>{{ submission.updated_at }}</dd>
+    <dt>First started</dt><dd>{{ submission.first_started_at|default_if_none:"Unavailable" }}</dd>
+    <dt>Description</dt><dd class="description">{{ submission.description }}</dd>
+</dl>

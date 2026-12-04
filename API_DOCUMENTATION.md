@@ -501,3 +501,122 @@ area at dashboard read time, and includes all valid retained history. It does
 not model current staffing, queue size, or changes in demand. Recent rollout,
 reopened legacy requests, and changes in service patterns can affect how
 representative the estimate is.
+
+## 14. US11 duplicate detection and review
+
+`POST /api/requests` accepts an optional `requester_name` string of 1–120
+characters after trimming, with at least one letter or number and no control
+characters. Omission and JSON `null` keep the request eligible
+for ordinary intake without generating name-based matches. The public intake
+response and staff-authenticated ordinary request reads omit requester names. A potential match requires the same
+normalised name, area and category. Normalisation applies Unicode canonical
+normalisation, case folding, and whitespace collapsing, preserving punctuation
+and literal entity text. A match requires staff review before any merge.
+
+The following endpoints require the existing staff or supervisor Bearer token.
+Successful responses containing review data use `Cache-Control: no-store`.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/duplicate-flags` | List pending, currently valid flags with justification, compared submissions, and a review token. |
+| `GET /api/duplicate-flags/{id}` | Read a flag and its decision, including the reason and staff ID when recorded. |
+| `POST /api/duplicate-flags/{id}/accept` | Accept with `canonical_id` and the comparison's `review_token`. The canonical request retains its operational status and priority. |
+| `POST /api/duplicate-flags/{id}/reject` | Keep both requests separate with a required `reason` of 1–500 characters after trimming. |
+| `GET /api/requests/{id}/duplicate-history` | Read the active request and original submissions, bookings and triage drafts, from either request ID. |
+| `POST /api/requests/{canonical_id}/duplicate-history/bookings/{booking_id}/cancel` | Cancel a specific redundant confirmed booking with a required `reason` of 1–500 characters. |
+
+A stale review, a conflicting decision, or an attempt to change a merged source
+returns HTTP 409. The request list excludes merged sources, but an existing
+request detail URL can still retrieve the original submission with a staff or
+supervisor Bearer token. History rejects a corrupt link to an inactive canonical
+record with HTTP 409.
+Staff history shows the original data, including conflicting priorities and
+statuses. It retains the canonical request fields from before its first merge
+even after later edits. Merging keeps each booking and draft attached to its original request
+and leaves centre capacity unchanged. Archived triage drafts remain readable.
+Explicit cancellation retains the booking and restores its reserved spaces once.
+Seeded demo bookings do not count as reservations. The last confirmed reservation
+in a merged group is protected by this workflow. Staff decisions and cancellations produce
+US06 audit entries. Requests with duplicate review history are protected from
+ordinary deletion and supervisor bulk purge.
+
+The standard Flask startup and `python -m flask --app app init-db` apply a
+transactional, repeatable SQLite upgrade. It adds nullable request and booking
+fields and the duplicate-flag table without backfilling names or changing
+existing records. In deployments with `HEATSHIELD_ENCRYPTION_KEY`, names,
+pre-merge snapshots and decision reasons use the existing Fernet helpers. Use fictional data in local
+development without encryption. The staff dashboard exposes the workflow under
+**Review potential duplicates**.
+
+The US11 columns and duplicate-pair table are initialised by the same
+transactional SQLite `init-db` upgrade as US08c and US12. Restarting the
+initialisation preserves existing requests, bookings and triage records.
+
+Merged original requests remain readable in the staff duplicate and triage
+history. Operational writes to a merged original, including new triage
+generation, draft editing, approval, rejection and abandonment, return
+`409 Conflict`. Staff must use the active canonical request for new work.
+A draft or booking change on either submission invalidates the duplicate
+merge's review token and requires staff to reload the comparison.
+
+## US21 staff triage review and transparency
+
+The staff request detail links to a protected triage review page. Staff can
+generate a recommendation, compare the original with the working assessment,
+or write an assessment without making an AI call. Review pages and protected
+triage responses use `Cache-Control: no-store`.
+
+`POST /api/requests/{request_id}/triage/assessments` requires a staff or
+supervisor Bearer token. Submit `summary`, `category`, `priority`, `rationale`
+and `support_option`. It returns a staff-origin pending draft and records
+`triage_assessment_created` in the same transaction. It does not change the
+request. Use the existing US08c edit, approve, reject and abandon operations to
+continue review. Approval changes request category and priority only.
+
+Draft read responses include an `origin`, a `revision`, and an immutable
+`original_recommendation` where available. The snapshot contains the validated
+recommendation, original incomplete and missing-field indicators, actual
+recommendation source, and any recognised fallback reason or attempted provider.
+The snapshot is encrypted when the existing encryption key is configured.
+The `original_snapshot_state` is `available`, `missing`, or `unreadable`.
+Staff-authored and legacy drafts have no captured original. Unreadable
+snapshots expose no stored content and block approval. Staff can reject or
+abandon the draft and write a new assessment.
+
+Every draft PATCH and POST to approve, reject or abandon requires a JSON
+object with the non-negative integer `revision` from the reviewed draft.
+For example, `{"revision": 2}` approves revision 2. Missing, null,
+Boolean, fractional, negative or otherwise invalid revisions return `400`.
+An outdated revision or a conflicting decision returns `409`. An unsuccessful
+mutation leaves the draft, confirmed request, bookings and decision audit
+unchanged.
+
+Approval also compares the confirmed request's update timestamp captured
+when the draft was generated or the manual assessment was saved. A changed
+request or a legacy draft without a captured version returns `409` with
+`code: "request_review_stale"`. Staff must review the current request and
+save a new assessment before applying a decision. Editing the old draft
+does not refresh its captured version. The draft list supplies
+`request_review_current` for the review page. Approval applies category
+and priority and records the decision in one transaction.
+
+For an incomplete AI placeholder, staff must supply their own summary,
+rationale and support option and resolve the missing-information indicators.
+Case, whitespace and punctuation alone do not count as a replacement.
+This check cannot establish clinical or operational correctness. The manual
+form remains available if AI is blocked or unavailable. Generation and
+saving a draft leave the confirmed request unchanged.
+
+The transactional `init-db` upgrade adds origin, snapshot, revision and
+reviewed-request timestamp columns. Existing records remain intact and
+original recommendations or review versions are not inferred for them.
+
+When US20 blocks AI generation, the dashboard presents the medical-advice
+disclaimer and healthcare links from the application. No AI draft is created.
+An authorised staff member can still save a manual welfare assessment.
+US20 scans all three free-text recommendation fields before snapshot capture.
+The original snapshot records `medical_content_redacted` and contains only
+the sanitised recommendation. Clearing the incomplete flags alone cannot
+approve a redacted draft. Staff must supply their own assessment text.
+Merged originals remain readable in staff history. AI generation, manual
+assessment creation and draft mutations on a merged original return `409`.

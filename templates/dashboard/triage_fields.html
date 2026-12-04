@@ -1,0 +1,20 @@
+<label for="{{ prefix }}-summary">Summary</label>
+<textarea id="{{ prefix }}-summary" name="summary" required maxlength="2000">{{ assessment.summary }}</textarea>
+<label for="{{ prefix }}-category">Category</label>
+<select id="{{ prefix }}-category" name="category" required>
+    <option value="">Select a category</option>
+    {% for category in categories %}
+        <option value="{{ category }}"{% if category == assessment.category %} selected{% endif %}>{{ category|capfirst }}</option>
+    {% endfor %}
+</select>
+<label for="{{ prefix }}-priority">Priority</label>
+<select id="{{ prefix }}-priority" name="priority" required>
+    <option value="">Select a priority</option>
+    {% for priority in priorities %}
+        <option value="{{ priority }}"{% if priority == assessment.priority %} selected{% endif %}>{{ priority|capfirst }}</option>
+    {% endfor %}
+</select>
+<label for="{{ prefix }}-rationale">Rationale</label>
+<textarea id="{{ prefix }}-rationale" name="rationale" required maxlength="2000">{{ assessment.rationale }}</textarea>
+<label for="{{ prefix }}-support">Support option</label>
+<textarea id="{{ prefix }}-support" name="support_option" required maxlength="2000">{{ assessment.support_option }}</textarea>

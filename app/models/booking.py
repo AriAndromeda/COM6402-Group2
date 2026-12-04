@@ -18,6 +18,8 @@ class Booking(db.Model):
     spaces_required = db.Column(db.Integer, nullable=False)
     status = db.Column(db.String(20), nullable=False, default="confirmed")
 
+    cancellation_reason = db.Column(db.Text, nullable=True)
+
     def to_dict(self):
         return {
             "id": self.id,
