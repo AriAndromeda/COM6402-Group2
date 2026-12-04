@@ -15,6 +15,7 @@ tags:
   - name: Support Requests
   - name: Cooling Centres
   - name: Bookings
+  - name: CAPTCHA
   - name: Documentation
 
 components:
@@ -67,7 +68,7 @@ components:
 
     SupportRequestCreate:
       type: object
-      required: [description, category, area]
+      required: [description, category, area, captcha_token, captcha_answer]
       properties:
         description:
           type: string
@@ -84,6 +85,17 @@ components:
         status:
           type: string
           enum: [new, in progress, completed]
+        captcha_token:
+          type: string
+          maxLength: 512
+          description: One-time token from GET /api/captcha
+        captcha_answer:
+          oneOf:
+            - type: integer
+            - type: string
+              maxLength: 10
+              pattern: '^[0-9]+$'
+          description: ASCII decimal solution to the CAPTCHA question
         requester_name:
           type: string
           minLength: 1
@@ -91,6 +103,20 @@ components:
           description: >
             Optional US11 requester display name for duplicate matching.
             Accepted on create only; not included in ordinary list/detail responses.
+
+    CaptchaChallenge:
+      type: object
+      required: [captcha_token, question, expires_in]
+      properties:
+        captcha_token:
+          type: string
+        question:
+          type: string
+          example: What is 3 + 5?
+        expires_in:
+          type: integer
+          minimum: 1
+          description: Seconds until the token expires
 
     SupportRequestUpdate:
       type: object
@@ -242,6 +268,31 @@ paths:
       responses:
         "200":
           description: Interactive Swagger UI
+
+  /api/captcha:
+    get:
+      tags: [CAPTCHA]
+      summary: Issue a short-lived math CAPTCHA for public submissions
+      operationId: getCaptcha
+      responses:
+        "200":
+          description: Challenge issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaptchaChallenge"
+        "429":
+          description: Too many CAPTCHA requests from this client
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: CAPTCHA signing secret not configured outside development
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/requests:
     get:

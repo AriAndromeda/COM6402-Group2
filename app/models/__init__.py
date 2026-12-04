@@ -8,6 +8,7 @@ from .staff_user import StaffUser
 from .audit_log import AuditLog
 from .security_audit_log import SecurityAuditLog
 from .triage_draft import TriageDraft
+from .captcha_nonce import CaptchaNonce
 
 __all__ = [
     "SupportRequest",
@@ -18,4 +19,5 @@ __all__ = [
     "AuditLog",
     "SecurityAuditLog",
     "TriageDraft",
+    "CaptchaNonce",
 ]

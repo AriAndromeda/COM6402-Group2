@@ -74,9 +74,15 @@ def test_openapi_yaml_exists_and_parses():
     response_schema = document["components"]["schemas"]["SupportRequest"]
     assert "requester_name" in create_schema["properties"]
     assert "requester_name" not in response_schema.get("properties", {})
+    assert "captcha_token" in create_schema["properties"]
+    assert "captcha_answer" in create_schema["properties"]
+    assert "captcha_token" in create_schema["required"]
+    assert "captcha_answer" in create_schema["required"]
+    assert "CaptchaChallenge" in document["components"]["schemas"]
     paths = document["paths"]
     for required_path in (
         "/api/health",
+        "/api/captcha",
         "/api/requests",
         "/api/requests/{request_id}",
         "/api/centres",
@@ -87,6 +93,8 @@ def test_openapi_yaml_exists_and_parses():
         "/api/openapi.json",
     ):
         assert required_path in paths
+    assert "429" in paths["/api/captcha"]["get"]["responses"]
+    assert "503" in paths["/api/captcha"]["get"]["responses"]
 
     # Staff-protected operations document role/auth failures and key conflicts.
     assert "403" in paths["/api/requests"]["get"]["responses"]

@@ -96,10 +96,39 @@ Required JSON fields:
 - description
 - category
 - area
+- captcha_token (from `GET /api/captcha`)
+- captcha_answer (solution to the challenge question)
 
 Optional fields:
 - priority (default: medium)
 - status (default: new)
+
+CAPTCHA:
+1. Call `GET /api/captcha` to receive `{ captcha_token, question, expires_in }`.
+2. Include `captcha_token` and `captcha_answer` on `POST /api/requests`.
+3. Tokens are single-use (persisted nonce claim), expire after about 10 minutes,
+   and expired claims are purged from storage.
+4. Failed or missing captcha responses return HTTP 400 with a JSON `error`.
+5. Challenge minting is rate-limited per client IP (HTTP 429 when exceeded).
+
+Limitation: the challenge is simple arithmetic and can be solved by
+automation. It is a lightweight bot friction control, not a full anti-abuse
+system. Production deployments should set a strong
+`HEATSHIELD_CAPTCHA_SECRET` and may add a stronger CAPTCHA provider later.
+
+Configuration:
+- `HEATSHIELD_CAPTCHA_SECRET` — required outside development/test.
+- Development/test may use a process-local ephemeral secret (no shared
+  predictable default string).
+- In automated tests (`TESTING=true`), captcha fields may be omitted unless
+  `CAPTCHA_REQUIRED` / `HEATSHIELD_CAPTCHA_REQUIRED` forces enforcement.
+
+Optional US11 field `requester_name` remains compatible with CAPTCHA-protected
+public create.
+
+OpenAPI/Swagger (`openapi.yaml`, `/api/docs/`) documents `GET /api/captcha`
+and the required `captcha_token` / `captcha_answer` fields on
+`POST /api/requests`.
 
 Example request:
 
@@ -108,7 +137,9 @@ Example request:
   "category": "welfare",
   "area": "Bolton",
   "priority": "high",
-  "status": "new"
+  "status": "new",
+  "captcha_token": "<token from /api/captcha>",
+  "captcha_answer": 7
 }
 
 Successful response:

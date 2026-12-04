@@ -24,7 +24,8 @@ A staff dashboard for managing cooling-centre support requests. The application 
 |---|---|---|
 | `/api/health` | GET | Health check – returns `{"status": "ok"}` (public) |
 | `/api/requests` | GET | Staff-only list of support requests (filterable by `category`, `area`, `priority`, `status`, free-text `q`) |
-| `/api/requests` | POST | Public create of a support request |
+| `/api/requests` | POST | Public create of a support request (requires CAPTCHA from `GET /api/captcha`) |
+| `/api/captcha` | GET | Issue a short-lived math CAPTCHA for public submissions (rate-limited; set `HEATSHIELD_CAPTCHA_SECRET` outside development) |
 | `/api/requests/<id>` | GET / PATCH / DELETE | Staff-only get/update/delete of a single request |
 | `/api/centres` | GET / POST | Staff-only list or create centres |
 | `/api/centres/<id>` | GET | Staff-only get of a single centre |
@@ -264,7 +265,8 @@ Access tokens must remain confidential and must never be
 committed to GitHub.
 
 Public support-request submission remains available through
-POST `/api/requests`.
+POST `/api/requests`, and requires a solved CAPTCHA from
+`GET /api/captcha` (`captcha_token` + `captcha_answer`).
 
 ### Audit Logging
 
