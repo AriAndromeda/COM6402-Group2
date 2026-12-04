@@ -377,6 +377,9 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get("/")
 
         self.assertEqual(response.status_code, 403)
+        self.assertContains(response, "Access denied", status_code=403)
+        self.assertContains(response, "Sign out", status_code=403)
+        self.assertContains(response, 'action="/logout/"', status_code=403)
 
     @patch("dashboard.views._get_json")
     def test_authorised_staff_can_access_dashboard(self, mock_get):

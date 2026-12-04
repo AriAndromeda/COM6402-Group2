@@ -101,7 +101,9 @@ Required JSON fields:
 
 Optional fields:
 - priority (default: medium)
-- status (default: new)
+
+Status is always set to `new` on create. Clients cannot supply `status`
+(staff update status later with `PATCH /api/requests/{id}`).
 
 CAPTCHA:
 1. Call `GET /api/captcha` to receive `{ captcha_token, question, expires_in }`.
@@ -137,7 +139,6 @@ Example request:
   "category": "welfare",
   "area": "Bolton",
   "priority": "high",
-  "status": "new",
   "captcha_token": "<token from /api/captcha>",
   "captcha_answer": 7
 }
@@ -532,8 +533,9 @@ Later edits or reopening preserve it. Requests already in progress at rollout,
 requests created in progress, and requests completed without a start remain
 unobserved unless a later `new` to `in progress` transition is recorded.
 
-The standard `python app.py` startup upgrades SQLite in place. For a server
-that imports the Flask application, run `python -m flask --app app init-db`
+`python app.py` and `./start.sh` run the same transactional SQLite upgrade as
+`python -m flask --app app init-db`. Prefer starting Flask (or `./start.sh`)
+before `seed_data.py` so new columns exist.
 against its configured database before starting the new version. The upgrade
 adds a nullable column and can be rerun. Existing rows and timestamps remain
 intact, with no inferred starts. Back up the SQLite database before rollout.

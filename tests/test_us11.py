@@ -107,8 +107,13 @@ def test_sensitive_fields_are_encrypted_when_configured(client, staff_headers, m
 
 
 def test_merge_keeps_original_data_and_explicitly_releases_one_booking(client, staff_headers, monkeypatch):
-    first = submit(client, description="a" * 500, priority="high", status="new")
-    second = submit(client, description="b" * 500, priority="critical", status="in progress")
+    first = submit(client, description="a" * 500, priority="high")
+    second = submit(client, description="b" * 500, priority="critical")
+    assert client.patch(
+        f"/api/requests/{second}",
+        headers=staff_headers,
+        json={"status": "in progress"},
+    ).status_code == 200
     source = db.session.get(SupportRequest, second)
     source.first_started_at = datetime(2030, 7, 1, 9, tzinfo=timezone.utc)
     centre = CoolingCentre(name="Hall", area="Bolton", capacity=8, spaces_available=4)

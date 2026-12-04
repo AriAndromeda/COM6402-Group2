@@ -11,6 +11,22 @@ Run: python -m pytest tests/test_us05.py -v
 import pytest
 
 
+def _create_request(client, staff_headers=None, **fields):
+    """Create a request; apply status via staff PATCH when provided."""
+    status = fields.pop("status", None)
+    response = client.post("/api/requests", json=fields)
+    assert response.status_code == 201, response.get_json()
+    if status is not None and status != "new":
+        assert staff_headers is not None
+        patched = client.patch(
+            f"/api/requests/{response.json['id']}",
+            headers=staff_headers,
+            json={"status": status},
+        )
+        assert patched.status_code == 200, patched.get_json()
+    return response
+
+
 def test_filter_by_category(client, staff_headers):
     """Verify that requests can be filtered by category."""
     response = client.post("/api/requests", json={
@@ -38,21 +54,22 @@ def test_filter_by_category(client, staff_headers):
 
 def test_filter_by_status(client, staff_headers):
     """Verify that requests can be filtered by status."""
-    response = client.post("/api/requests", json={
-        "description": "Water assistance needed",
-        "category": "welfare",
-        "area": "Bolton",
-        "status": "new"
-    })
-    assert response.status_code == 201
-
-    response = client.post("/api/requests", json={
-        "description": "Cooling assistance required",
-        "category": "cooling",
-        "area": "Manchester",
-        "status": "in progress"
-    })
-    assert response.status_code == 201
+    _create_request(
+        client,
+        staff_headers,
+        description="Water assistance needed",
+        category="welfare",
+        area="Bolton",
+        status="new",
+    )
+    _create_request(
+        client,
+        staff_headers,
+        description="Cooling assistance required",
+        category="cooling",
+        area="Manchester",
+        status="in progress",
+    )
 
     # Retrieve only requests that are in progress
     response = client.get("/api/requests?status=in%20progress", headers=staff_headers)
@@ -142,8 +159,7 @@ def test_combined_filters(client, staff_headers):
     ]
 
     for data in requests:
-        response = client.post("/api/requests", json=data)
-        assert response.status_code == 201
+        _create_request(client, staff_headers, **data)
 
     # Apply category, area, priority and status filters
     response = client.get(
@@ -186,14 +202,15 @@ def test_health_check(client):
 )
 def test_filters_with_no_matching_results(client, staff_headers, filters):
     """Verify that searches without matches return an empty list."""
-    response = client.post("/api/requests", json={
-        "description": "Water assistance needed",
-        "category": "welfare",
-        "area": "Bolton",
-        "priority": "low",
-        "status": "new"
-    })
-    assert response.status_code == 201
+    _create_request(
+        client,
+        staff_headers,
+        description="Water assistance needed",
+        category="welfare",
+        area="Bolton",
+        priority="low",
+        status="new",
+    )
 
     response = client.get(
         "/api/requests",
@@ -260,8 +277,7 @@ def test_multiple_filter_combinations(
     ]
 
     for data in requests:
-        response = client.post("/api/requests", json=data)
-        assert response.status_code == 201
+        _create_request(client, staff_headers, **data)
 
     response = client.get(
         "/api/requests",
@@ -292,14 +308,15 @@ def test_multiple_filter_combinations(
 )
 def test_invalid_filter_values(client, staff_headers, filters):
     """Verify existing behaviour for unsupported filter values."""
-    response = client.post("/api/requests", json={
-        "description": "Water assistance needed",
-        "category": "welfare",
-        "area": "Bolton",
-        "priority": "high",
-        "status": "new"
-    })
-    assert response.status_code == 201
+    _create_request(
+        client,
+        staff_headers,
+        description="Water assistance needed",
+        category="welfare",
+        area="Bolton",
+        priority="high",
+        status="new",
+    )
 
     response = client.get(
         "/api/requests",
@@ -399,7 +416,7 @@ def test_free_text_q_combines_with_other_filters(client, staff_headers):
             "status": "new",
         },
     ):
-        assert client.post("/api/requests", json=payload).status_code == 201
+        _create_request(client, staff_headers, **payload)
 
     response = client.get(
         "/api/requests",

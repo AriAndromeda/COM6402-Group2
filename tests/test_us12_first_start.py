@@ -54,10 +54,21 @@ def test_records_first_transition_in_utc_and_preserves_it(client, staff_headers,
     ("new", "completed"), ("in progress", "in progress"), ("completed", "in progress"),
 ])
 def test_other_status_changes_do_not_infer_a_start(client, staff_headers, initial_status, next_status):
-    created = client.post(f"/api/requests{INCLUDE_START}", json={**REQUEST_DATA, "status": initial_status})
+    from app import SupportRequest, db
+
+    created = client.post(f"/api/requests{INCLUDE_START}", json=REQUEST_DATA)
+    assert created.status_code == 201
     assert created.json["first_started_at"] is None
+    request_id = created.json["id"]
+    if initial_status != "new":
+        # Seed a non-new status without the first-start transition stamp.
+        row = db.session.get(SupportRequest, request_id)
+        row.status = initial_status
+        db.session.commit()
     response = client.patch(
-        f"/api/requests/{created.json['id']}{INCLUDE_START}", json={"status": next_status}, headers=staff_headers
+        f"/api/requests/{request_id}{INCLUDE_START}",
+        json={"status": next_status},
+        headers=staff_headers,
     )
     assert response.status_code == 200
     assert response.json["first_started_at"] is None

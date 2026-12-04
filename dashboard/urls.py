@@ -22,6 +22,7 @@ urlpatterns = [
         auth_views.LoginView.as_view(
             template_name="dashboard/public_account.html",
             next_page="dashboard:public_home",
+            redirect_authenticated_user=True,
         ),
         name="public_login",
     ),
@@ -34,7 +35,8 @@ urlpatterns = [
     path(
         "login/",
         auth_views.LoginView.as_view(
-            template_name="dashboard/login.html"
+            template_name="dashboard/login.html",
+            redirect_authenticated_user=True,
         ),
         name="login",
     ),

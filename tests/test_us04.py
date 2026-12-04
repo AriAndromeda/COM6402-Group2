@@ -235,6 +235,7 @@ class TestUS04aCreateRequests:
             },
         )
         assert resp.status_code == 400
+        assert resp.json["error"] == "Cannot set status"
 
     def test_create_invalid_category_returns_400(self, client: FlaskClient):
         resp = client.post(
@@ -253,10 +254,10 @@ class TestUS04aCreateRequests:
             "category": "welfare",
             "area": "Bolton",
             "priority": "high",
-            "status": "new",
         }
         resp = client.post("/api/requests", json=data)
         assert resp.status_code == 201
+        assert resp.json["status"] == "new"
 
     def test_create_non_json_body_returns_400(self, client: FlaskClient):
         resp = client.post(
@@ -323,16 +324,16 @@ class TestUS04aCreateRequests:
         assert resp.json["priority"] == "medium"
         assert resp.json["status"] == "new"
 
-    def test_welfare_record_with_explicit_status(self, client: FlaskClient):
+    def test_public_create_rejects_client_supplied_status(self, client: FlaskClient):
         data = {
             "description": "Elderly check needed",
             "category": "welfare",
             "area": "Bolton",
-            "status": "in progress",
+            "status": "completed",
         }
         resp = client.post("/api/requests", json=data)
-        assert resp.status_code == 201
-        assert resp.json["status"] == "in progress"
+        assert resp.status_code == 400
+        assert resp.json["error"] == "Cannot set status"
 
     # --- AC item 5: Test valid create and invalid/missing-field cases
 
@@ -352,13 +353,15 @@ class TestUS04aCreateRequests:
             ("priority", "medium"),
             ("priority", "high"),
             ("priority", "critical"),
-            ("status", "new"),
-            ("status", "in progress"),
-            ("status", "completed"),
         ],
     )
-    def test_create_all_enum_values(self, client: FlaskClient, field: Literal['priority'] | Literal['status'], value: Literal['low'] | Literal['medium'] | Literal['high'] | Literal['critical'] | Literal['new'] | Literal['in progress'] | Literal['completed']):
-        """Every allowed enum value for priority and status should succeed."""
+    def test_create_all_enum_values(
+        self,
+        client: FlaskClient,
+        field: Literal["priority"],
+        value: Literal["low", "medium", "high", "critical"],
+    ):
+        """Every allowed enum value for priority should succeed on create."""
         resp = client.post(
             "/api/requests",
             json={
@@ -379,7 +382,6 @@ class TestUS04aCreateRequests:
                 "category": "Welfare",
                 "area": "Bolton",
                 "priority": "HIGH",
-                "status": "New",
             },
         )
         assert resp.status_code == 201
@@ -680,6 +682,58 @@ class TestDeleteRequests:
         )
 
         assert response.status_code == 404
+
+    def test_delete_releases_confirmed_booking_capacity(
+        self, client: FlaskClient, staff_headers: dict[str, str]
+    ):
+        """Deleting a request restores centre spaces and removes its bookings."""
+        from app import Booking, CoolingCentre, db
+
+        created = client.post(
+            "/api/requests",
+            json={
+                "description": "Needs cooling then delete",
+                "category": "cooling",
+                "area": "Bolton",
+            },
+        )
+        assert created.status_code == 201
+        request_id = created.json["id"]
+
+        centre = CoolingCentre(
+            name="Delete Hall",
+            area="Bolton",
+            capacity=10,
+            spaces_available=10,
+            status="open",
+        )
+        db.session.add(centre)
+        db.session.flush()
+        db.session.add(
+            Booking(
+                request_id=request_id,
+                centre_id=centre.id,
+                booking_date="2030-07-01",
+                booking_time="10:00",
+                spaces_required=3,
+                status="confirmed",
+            )
+        )
+        centre.spaces_available = 7
+        db.session.commit()
+        centre_id = centre.id
+
+        deleted = client.delete(
+            f"/api/requests/{request_id}",
+            headers=staff_headers,
+        )
+        assert deleted.status_code == 204
+
+        refreshed = db.session.get(CoolingCentre, centre_id)
+        assert refreshed.spaces_available == 10
+        assert db.session.scalars(
+            db.select(Booking).where(Booking.request_id == request_id)
+        ).all() == []
 
 
 # ======================================================================

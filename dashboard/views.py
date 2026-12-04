@@ -62,6 +62,9 @@ def register(request):
 
 @login_required(login_url="dashboard:public_login")
 def public_home(request):
+    # Staff who used the public login still need a route into the dashboard.
+    if request.user.groups.filter(name="Heat Shield Staff").exists():
+        return redirect("dashboard:index")
     return render(request, "dashboard/public_account.html")
 
 
@@ -699,7 +702,9 @@ def update_request_status(user, request_id, new_status):
     return False, "Unable to update the request."
 
 
+@never_cache
 @login_required
+@require_http_methods(["GET", "HEAD", "POST"])
 def request_detail(request, request_id):
     """Display and update a support request for authorised staff."""
 
@@ -711,6 +716,7 @@ def request_detail(request, request_id):
         )
 
     error_message = None
+    service_unavailable = False
 
     if request.method == "POST":
         new_status = request.POST.get("status", "").strip()
@@ -739,13 +745,23 @@ def request_detail(request, request_id):
             "Staff API credentials were rejected by the support service."
         ) from exc
 
-    if not isinstance(support_request, dict):
+    if support_request is None:
+        # Flask unreachable / timeout — keep a friendly page, not a debug 404.
+        service_unavailable = True
+        support_request = {"id": request_id}
+        if error_message is None:
+            error_message = (
+                "The support service is temporarily unavailable. "
+                "Refresh to try again."
+            )
+    elif not isinstance(support_request, dict):
         raise Http404("Support request not found")
 
     context = {
         "support_request": support_request,
         "allowed_statuses": ALLOWED_REQUEST_STATUSES,
         "error_message": error_message,
+        "service_unavailable": service_unavailable,
     }
 
     return render(

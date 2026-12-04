@@ -167,9 +167,9 @@ def get_port():
 
 
 if __name__ == "__main__":
-    # Create the table if it does not already exist.
+    # Create missing tables and apply in-place SQLite upgrades (US12 / US08c).
     with app.app_context():
-        db.create_all()
+        init_db()
 
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
     app.run(debug=debug_mode, host="127.0.0.1", port=get_port())

@@ -81,6 +81,16 @@ def test_signed_in_user_cannot_register_another_account(client, django_user_mode
     assert client.session["_auth_user_id"] == str(user.pk)
 
 
+def test_staff_public_home_redirects_to_dashboard(client, django_user_model):
+    staff = django_user_model.objects.create_user("staff_resident", password=PASSWORD)
+    staff.groups.add(Group.objects.create(name="Heat Shield Staff"))
+    client.force_login(staff)
+
+    response = client.get(reverse("dashboard:public_home"))
+    assert response.status_code == 302
+    assert response.url == reverse("dashboard:index")
+
+
 def test_username_taken_after_validation_is_rejected(client, django_user_model, monkeypatch):
     validate = UserCreationForm.is_valid
 

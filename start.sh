@@ -71,8 +71,16 @@ else
     fi
 fi
 
+echo "Upgrading Flask SQLite schema (init-db)..."
+PORT="$FLASK_PORT" python -m flask --app app init-db 2>&1 | grep -v "^$" || true
+
 echo "Applying Django migrations..."
 DJANGO_FLASK_API_URL="$DJANGO_API_URL" python manage.py migrate --noinput 2>&1 | grep -v "^$" || true
+
+if [ -z "${HEATSHIELD_API_TOKEN_SIDNEY:-}" ] && [ -z "${HEATSHIELD_SKIP_STAFF_HINT:-}" ]; then
+    echo "Hint: staff dashboard needs HEATSHIELD_API_TOKEN_<USERNAME> matching a Flask staff token."
+    echo "      Example: export HEATSHIELD_API_TOKEN_SIDNEY=... after provision_staff('sidney', ...)"
+fi
 
 echo "Starting Django dashboard on port 8000..."
 DJANGO_FLASK_API_URL="$DJANGO_API_URL" python manage.py runserver 8000 &
