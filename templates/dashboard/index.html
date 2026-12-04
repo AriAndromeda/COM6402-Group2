@@ -70,6 +70,15 @@
             padding: 0 1.5rem;
         }
 
+        .ai-status-notice {
+            margin-bottom: 1.25rem;
+            padding: 0.9rem 1rem;
+            border-left: 4px solid #b7791f;
+            background: #fffaf0;
+            color: #744210;
+            line-height: 1.45;
+        }
+
         /* ---- Metric cards row ---- */
         .metrics {
             display: grid;
@@ -489,6 +498,17 @@
 <main id="main-content" class="container" data-refresh-seconds="{{ refresh_seconds }}"
       data-refresh-ready="{{ data_unavailable|yesno:'false,true' }}">
     <p id="dashboard-refresh-status" role="status">{% if data_unavailable %}Some dashboard data is unavailable. Refresh to try again.{% endif %}</p>
+    <aside id="dashboard-ai-status" class="ai-status-notice" role="alert" {% if not ai_manual_mode %}hidden{% endif %}>
+        {% if ai_notice_reason == "unknown" %}
+        AI status cannot be checked. Staff bookings continue manually with standard validation.
+        {% elif ai_notice_reason == "not_configured" %}
+        AI assistance is not configured for live use. Staff bookings continue manually with standard validation.
+        {% elif ai_notice_reason == "unavailable" %}
+        The most recent live AI request failed. Staff bookings continue manually with standard validation.
+        {% else %}
+        AI service has not yet completed a successful live request. Staff bookings continue manually with standard validation.
+        {% endif %}
+    </aside>
 
     <!-- ====== REQUEST METRICS ====== -->
     <div class="metrics" id="dashboard-metrics" role="group" aria-label="Request metrics summary">

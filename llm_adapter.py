@@ -14,6 +14,7 @@ import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from threading import Lock
 from typing import Any
 
 import requests
@@ -86,20 +87,32 @@ class LlmAdapter:
 
     def __init__(self, config: LlmConfig | None = None):
         self.config = config or LlmConfig.from_environ()
+        self._availability = "unknown"
+        self._availability_lock = Lock()
 
-    def public_status(self) -> dict[str, Any]:
-        """Safe status payload — never includes credentials."""
-        configured = bool(self.config.api_key) if self.config.provider != "mock" else True
-        live_ready = (
+    def _live_ready(self) -> bool:
+        return (
             self.config.provider != "mock"
             and bool(self.config.api_key)
             and self.config.allow_external
         )
+
+    def _record_availability(self, availability: str) -> None:
+        with self._availability_lock:
+            self._availability = availability
+
+    def public_status(self) -> dict[str, Any]:
+        """Safe status payload — never includes credentials."""
+        configured = bool(self.config.api_key) if self.config.provider != "mock" else True
+        live_ready = self._live_ready()
+        with self._availability_lock:
+            availability = self._availability if live_ready else "not_configured"
         return {
             "provider": self.config.provider,
             "model": self.config.model if self.config.provider != "mock" else "mock",
             "configured": configured,
             "mode": "live" if live_ready else "mock",
+            "availability": availability,
             "allow_external": self.config.allow_external,
             "privacy_note": (
                 "Only fictional Heat Shield case text may be sent to external "
@@ -135,8 +148,11 @@ class LlmAdapter:
             return result
 
         try:
-            return self._generate_openai(cleaned)
+            result = self._generate_openai(cleaned)
+            self._record_availability("available")
+            return result
         except LlmRateLimitError as exc:
+            self._record_availability("unavailable")
             logger.warning(
                 "LLM rate limit; switching to mock mode (%s)",
                 exc.safe_message(self.config.api_key),
@@ -147,6 +163,7 @@ class LlmAdapter:
             result["text"] = FALLBACK_PREFIX + result["text"]
             return result
         except requests.Timeout:
+            self._record_availability("unavailable")
             logger.warning("LLM provider timed out; switching to mock mode")
             result = self._mock_result(cleaned)
             result["fallback_reason"] = "timeout"
@@ -154,6 +171,7 @@ class LlmAdapter:
             result["text"] = FALLBACK_PREFIX + result["text"]
             return result
         except Exception as exc:  # noqa: BLE001 - adapter must never leak upstream detail
+            self._record_availability("unavailable")
             logger.warning(
                 "LLM provider error; switching to mock mode (%s)",
                 _redact(str(exc), self.config.api_key),

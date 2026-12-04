@@ -249,6 +249,13 @@ Booking requests include:
 - booking_time
 - spaces_required
 
+Create responses also include `mode`:
+- `normal` when the LLM adapter is live and currently available
+- `manual` otherwise (mock/not configured, unavailable, or status check failed)
+
+Bookings are always staff-managed and do not call the LLM. `mode` is an
+adapter-status hint for dashboards and tooling (US10).
+
 The API returns 409 Conflict when the centre is closed
 or insufficient spaces are available.
 
@@ -345,10 +352,17 @@ Successful response (200 OK):
   "model": "mock",
   "configured": true,
   "mode": "mock",
+  "availability": "not_configured",
   "allow_external": false,
   "privacy_note": "Only fictional Heat Shield case text may be sent to external LLM providers. Set HEATSHIELD_LLM_ALLOW_EXTERNAL=true to enable live calls."
 }
 ```
+
+`availability` reflects runtime adapter health after live generate attempts:
+- `not_configured` — mock provider or live credentials/allow-external not ready
+- `unknown` — live-ready but no successful/failed generate recorded yet
+- `available` — last live generate succeeded
+- `unavailable` — last live generate failed (staff should use manual workflows)
 
 ### Generate
 

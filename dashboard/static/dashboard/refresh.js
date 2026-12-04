@@ -4,7 +4,7 @@
     const refreshButton = document.getElementById("dashboard-refresh");
     const pauseButton = document.getElementById("dashboard-pause");
     const regionIds = [
-        "dashboard-metrics", "dashboard-demand", "dashboard-waiting-times",
+        "dashboard-ai-status", "dashboard-metrics", "dashboard-demand", "dashboard-waiting-times",
         "dashboard-requests", "dashboard-centres", "dashboard-updated",
     ];
     const delay = Number(dashboard.dataset.refreshSeconds) * 1000;

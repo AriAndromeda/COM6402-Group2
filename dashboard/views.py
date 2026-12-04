@@ -359,11 +359,22 @@ def index(request):
         if centres_unavailable:
             data_unavailable = True
             centres = []
+        ai_status = _get_json("/llm/status", token=api_token)
     except FlaskApiAuthError as exc:
         raise PermissionDenied(
             "Staff API credentials were rejected by the support service."
         ) from exc
 
+    if not isinstance(ai_status, dict) or ai_status.get("mode") not in ("mock", "live"):
+        ai_notice_reason = "unknown"
+    elif ai_status.get("mode") != "live" or ai_status.get("availability") == "not_configured":
+        ai_notice_reason = "not_configured"
+    elif ai_status.get("availability") == "unavailable":
+        ai_notice_reason = "unavailable"
+    elif ai_status.get("availability") == "available":
+        ai_notice_reason = None
+    else:
+        ai_notice_reason = "unverified"
 
     total_capacity = sum(centre["capacity"] for centre in centres)
     total_available = sum(centre["spaces_available"] for centre in centres)
@@ -386,6 +397,8 @@ def index(request):
         "min_wait_observations": MIN_WAIT_OBSERVATIONS,
         "centres": centres,
         "centres_unavailable": centres_unavailable,
+        "ai_manual_mode": ai_notice_reason is not None,
+        "ai_notice_reason": ai_notice_reason,
         "total_capacity": total_capacity,
         "total_occupied": total_occupied,
         "total_available": total_available,
