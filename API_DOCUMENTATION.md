@@ -105,6 +105,10 @@ Configuration:
 Optional US11 field `requester_name` remains compatible with CAPTCHA-protected
 public create.
 
+When the Swagger/OpenAPI docs land, they should describe `GET /api/captcha`
+and the required `captcha_token` / `captcha_answer` fields on
+`POST /api/requests` to match this section.
+
 Example request:
 
 {

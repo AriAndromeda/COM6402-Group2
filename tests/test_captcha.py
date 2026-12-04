@@ -9,7 +9,6 @@ import time
 import pytest
 
 from app import CaptchaNonce, app as flask_app, db
-from app.utils import captcha as captcha_utils
 from app.utils.captcha import (
     ISSUE_RATE_LIMIT,
     MAX_ANSWER_CHARS,
@@ -17,6 +16,10 @@ from app.utils.captcha import (
     issue_captcha,
     verify_captcha,
 )
+
+
+def _nonce_count():
+    return db.session.execute(db.text("SELECT COUNT(*) FROM captcha_nonce")).scalar()
 
 
 def _solve_captcha(client):
@@ -159,7 +162,7 @@ def test_captcha_token_cannot_be_reused(client, captcha_required):
     )
     assert second.status_code == 400
     assert second.get_json()["error"] == "captcha_token has already been used"
-    assert db.session.query(CaptchaNonce).count() == 1
+    assert _nonce_count() == 1
 
 
 def test_expired_captcha_token_rejected_and_purged(client, captcha_required):
@@ -180,7 +183,9 @@ def test_expired_captcha_token_rejected_and_purged(client, captcha_required):
     ).decode("ascii")
 
     # Seed an expired nonce row; verification should purge it.
-    db.session.add(CaptchaNonce(nonce="old-expired-nonce", expires_at=int(time.time()) - 5))
+    db.session.add(
+        CaptchaNonce(nonce="old-expired-nonce", expires_at=int(time.time()) - 5)
+    )
     db.session.commit()
 
     response = client.post(
@@ -195,7 +200,12 @@ def test_expired_captcha_token_rejected_and_purged(client, captcha_required):
     )
     assert response.status_code == 400
     assert response.get_json()["error"] == "captcha_token has expired"
-    assert db.session.get(CaptchaNonce, "old-expired-nonce") is None
+    remaining = db.session.execute(
+        db.text(
+            "SELECT COUNT(*) FROM captcha_nonce WHERE nonce = 'old-expired-nonce'"
+        )
+    ).scalar()
+    assert remaining == 0
 
 
 @pytest.mark.parametrize(
@@ -332,3 +342,92 @@ def test_testing_mode_allows_omitted_captcha_by_default(client, staff_headers):
     assert response.status_code == 201
     listed = client.get("/api/requests", headers=staff_headers)
     assert len(listed.get_json()) == 1
+
+
+def test_allow_insecure_captcha_flag_permits_ephemeral_secret(monkeypatch, client):
+    monkeypatch.setenv("HEATSHIELD_ENV", "production")
+    monkeypatch.setenv("HEATSHIELD_ALLOW_INSECURE_CAPTCHA", "true")
+    monkeypatch.delenv("HEATSHIELD_CAPTCHA_SECRET", raising=False)
+    flask_app.config["TESTING"] = False
+    flask_app.extensions.pop("heatshield_captcha_ephemeral_secret", None)
+    try:
+        response = client.get("/api/captcha")
+        assert response.status_code == 200
+        assert response.get_json()["captcha_token"]
+    finally:
+        flask_app.config["TESTING"] = True
+
+
+def test_parse_token_rejects_malformed_payloads(client):
+    from app.utils import captcha as captcha_utils
+
+    assert captcha_utils._parse_token(flask_app, "") is None
+    assert captcha_utils._parse_token(flask_app, "!!!not-base64!!!") is None
+
+    # Valid base64 but missing signature separator after decode.
+    bare = base64.urlsafe_b64encode(b"no-signature-here").decode("ascii")
+    assert captcha_utils._parse_token(flask_app, bare) is None
+
+    challenge = issue_captcha(flask_app)
+    token = challenge["captcha_token"]
+    raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+    payload, _sig = raw.rsplit(":", 1)
+
+    bad_sig = base64.urlsafe_b64encode(f"{payload}:deadbeef".encode("utf-8")).decode(
+        "ascii"
+    )
+    assert captcha_utils._parse_token(flask_app, bad_sig) is None
+
+    secret = flask_app.extensions["heatshield_captcha_ephemeral_secret"]
+
+    def _signed(payload_text: str) -> str:
+        signature = hmac.new(
+            secret.encode("utf-8"),
+            payload_text.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return base64.urlsafe_b64encode(
+            f"{payload_text}:{signature}".encode("utf-8")
+        ).decode("ascii")
+
+    assert captcha_utils._parse_token(
+        flask_app, _signed(f"x:y:{int(time.time()) + 60}:abcd1234")
+    ) is None
+    assert captcha_utils._parse_token(
+        flask_app, _signed(f"1:2:{int(time.time()) + 60}:{'n' * 65}")
+    ) is None
+    assert captcha_utils._parse_token(
+        flask_app, _signed(f"1:2:{int(time.time()) + 60}:")
+    ) is None
+    assert captcha_utils._parse_token(
+        flask_app, _signed(f"1:2:{int(time.time()) + 60}")
+    ) is None
+
+
+def test_captcha_required_env_overrides(monkeypatch, client):
+    from app.utils.captcha import captcha_is_required
+
+    flask_app.config.pop("CAPTCHA_REQUIRED", None)
+    monkeypatch.setenv("HEATSHIELD_CAPTCHA_REQUIRED", "true")
+    assert captcha_is_required(flask_app) is True
+    monkeypatch.setenv("HEATSHIELD_CAPTCHA_REQUIRED", "false")
+    assert captcha_is_required(flask_app) is False
+
+
+def test_verify_rejects_non_string_token(client):
+    ok, error = verify_captcha(flask_app, 12345, "1")
+    assert ok is False
+    assert error == "captcha_token is invalid"
+
+
+def test_issue_captcha_raises_when_secret_unavailable(monkeypatch, client):
+    monkeypatch.setenv("HEATSHIELD_ENV", "production")
+    monkeypatch.delenv("HEATSHIELD_CAPTCHA_SECRET", raising=False)
+    monkeypatch.delenv("HEATSHIELD_ALLOW_INSECURE_CAPTCHA", raising=False)
+    flask_app.config["TESTING"] = False
+    flask_app.extensions.pop("heatshield_captcha_ephemeral_secret", None)
+    try:
+        with pytest.raises(RuntimeError, match="HEATSHIELD_CAPTCHA_SECRET"):
+            issue_captcha(flask_app)
+    finally:
+        flask_app.config["TESTING"] = True

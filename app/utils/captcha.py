@@ -18,8 +18,6 @@ import threading
 import time
 from typing import Any
 
-from sqlalchemy.exc import IntegrityError
-
 DEFAULT_TTL_SECONDS = 10 * 60
 MAX_ANSWER_CHARS = 10
 MAX_TOKEN_CHARS = 512
@@ -106,34 +104,41 @@ def check_issue_rate_limit(app, client_ip: str | None) -> tuple[bool, str]:
     return True, ""
 
 
-def _purge_expired_nonces(now: int | None = None) -> None:
+def _purge_expired_nonces(app, now: int | None = None, *, commit: bool = True) -> None:
+    """Delete expired nonce rows. Uses SQL text to avoid ORM cache quirks."""
     from app.database import db
-    from app.models.captcha_nonce import CaptchaNonce
 
     cutoff = int(time.time()) if now is None else int(now)
-    (
-        db.session.query(CaptchaNonce)
-        .filter(CaptchaNonce.expires_at < cutoff)
-        .delete(synchronize_session=False)
+    db.session.execute(
+        db.text("DELETE FROM captcha_nonce WHERE expires_at < :cutoff"),
+        {"cutoff": cutoff},
     )
+    if commit:
+        db.session.commit()
 
 
-def _claim_nonce(nonce: str, expires_at: int) -> bool:
-    """Persist a one-time nonce claim. False if already claimed."""
+def _claim_nonce(app, nonce: str, expires_at: int) -> bool:
+    """Persist a one-time nonce claim. False if already claimed.
+
+    Commits immediately so concurrent workers / processes share the claim
+    via the application database (survives restarts).
+    """
     from app.database import db
-    from app.models.captcha_nonce import CaptchaNonce
 
-    _purge_expired_nonces()
+    _purge_expired_nonces(app, commit=False)
     try:
-        db.session.add(CaptchaNonce(nonce=nonce, expires_at=expires_at))
+        db.session.execute(
+            db.text(
+                "INSERT INTO captcha_nonce (nonce, expires_at) "
+                "VALUES (:nonce, :expires_at)"
+            ),
+            {"nonce": nonce, "expires_at": int(expires_at)},
+        )
         db.session.commit()
         return True
-    except IntegrityError:
-        db.session.rollback()
-        return False
     except Exception:
         db.session.rollback()
-        raise
+        return False
 
 
 def issue_captcha(app, *, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict[str, Any]:
@@ -229,7 +234,7 @@ def verify_captcha(app, token: Any, answer: Any) -> tuple[bool, str]:
     left, right, expires_at, nonce = parsed
     now = int(time.time())
     if expires_at < now:
-        _purge_expired_nonces(now)
+        _purge_expired_nonces(app, now)
         return False, "captcha_token has expired"
 
     answer_text, answer_error = _normalise_answer(answer)
@@ -238,10 +243,9 @@ def verify_captcha(app, token: Any, answer: Any) -> tuple[bool, str]:
     if int(answer_text) != left + right:
         return False, "captcha_answer is incorrect"
 
-    if not _claim_nonce(nonce, expires_at):
+    if not _claim_nonce(app, nonce, expires_at):
         return False, "captcha_token has already been used"
     return True, ""
-
 
 def captcha_is_required(app) -> bool:
     """Whether public create must include a solved captcha.

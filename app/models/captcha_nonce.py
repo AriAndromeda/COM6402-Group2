@@ -1,11 +1,9 @@
-"""Persisted CAPTCHA nonce claims (replay protection across restarts)."""
+"""One-time CAPTCHA nonce claims for replay protection."""
 
 from app.database import db
 
 
 class CaptchaNonce(db.Model):
-    """One-time nonce for a solved/claimed CAPTCHA token."""
-
     __tablename__ = "captcha_nonce"
 
     nonce = db.Column(db.String(64), primary_key=True)
