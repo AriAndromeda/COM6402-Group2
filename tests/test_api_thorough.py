@@ -9,38 +9,52 @@ from app.controllers.docs_bp import load_openapi_document
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OPENAPI_PATH = REPO_ROOT / "openapi.yaml"
 
-REQUEST_REQUIRED = {
-    "id",
-    "description",
-    "category",
-    "area",
-    "priority",
-    "status",
-}
-CENTRE_REQUIRED = {
-    "id",
-    "name",
-    "area",
-    "capacity",
-    "spaces_available",
-    "opening_hours",
-    "status",
-}
-BOOKING_REQUIRED = {
-    "id",
-    "request_id",
-    "centre_id",
-    "booking_date",
-    "booking_time",
-    "spaces_required",
-    "status",
+_TYPE_CHECKS = {
+    "string": lambda value: isinstance(value, str),
+    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+    "boolean": lambda value: isinstance(value, bool),
+    "array": lambda value: isinstance(value, list),
+    "object": lambda value: isinstance(value, dict),
 }
 
 
-def _assert_object_shape(payload, required_keys):
-    assert isinstance(payload, dict)
-    missing = required_keys - set(payload)
-    assert not missing, f"Missing keys: {sorted(missing)}"
+def _component_schema(name):
+    document = load_openapi_document()
+    schema = document["components"]["schemas"][name]
+    assert isinstance(schema, dict), f"Missing OpenAPI schema: {name}"
+    return schema
+
+
+def _validate_against_openapi_schema(payload, schema_name):
+    """Validate a JSON payload against an OpenAPI component schema."""
+    schema = _component_schema(schema_name)
+    assert isinstance(payload, dict), f"{schema_name} payload must be an object"
+
+    required = schema.get("required") or []
+    missing = [key for key in required if key not in payload]
+    assert not missing, f"{schema_name} missing required keys: {missing}"
+
+    properties = schema.get("properties") or {}
+    for key, value in payload.items():
+        if key not in properties:
+            # OpenAPI default is to allow additional properties.
+            continue
+        prop = properties[key]
+        expected_type = prop.get("type")
+        if expected_type:
+            checker = _TYPE_CHECKS[expected_type]
+            assert checker(value), (
+                f"{schema_name}.{key} expected {expected_type}, got {type(value).__name__}"
+            )
+        if "enum" in prop and value is not None:
+            assert value in prop["enum"], (
+                f"{schema_name}.{key} value {value!r} not in {prop['enum']}"
+            )
+        if expected_type == "string" and "maxLength" in prop:
+            assert len(value) <= prop["maxLength"]
+        if expected_type == "integer" and "minimum" in prop and value is not None:
+            assert value >= prop["minimum"]
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +69,11 @@ def test_openapi_yaml_exists_and_parses():
 
     assert document["openapi"].startswith("3.")
     assert document["info"]["title"] == "HeatShield API"
+    assert document["servers"][0]["url"] == "/"
+    create_schema = document["components"]["schemas"]["SupportRequestCreate"]
+    response_schema = document["components"]["schemas"]["SupportRequest"]
+    assert "requester_name" in create_schema["properties"]
+    assert "requester_name" not in response_schema.get("properties", {})
     paths = document["paths"]
     for required_path in (
         "/api/health",
@@ -68,6 +87,13 @@ def test_openapi_yaml_exists_and_parses():
         "/api/openapi.json",
     ):
         assert required_path in paths
+
+    # Staff-protected operations document role/auth failures and key conflicts.
+    assert "403" in paths["/api/requests"]["get"]["responses"]
+    assert "403" in paths["/api/requests/{request_id}"]["patch"]["responses"]
+    assert "404" in paths["/api/requests/{request_id}"]["get"]["responses"]
+    assert "409" in paths["/api/bookings"]["post"]["responses"]
+    assert "409" in paths["/api/requests/{request_id}"]["delete"]["responses"]
 
 
 def test_load_openapi_document_matches_file():
@@ -102,11 +128,11 @@ def test_swagger_ui_docs_endpoint(client):
 
 
 # ---------------------------------------------------------------------------
-# Contract checks against OpenAPI-required fields
+# Contract checks against OpenAPI component schemas
 # ---------------------------------------------------------------------------
 
 
-def test_response_shapes_match_openapi_required_fields(client, staff_headers):
+def test_responses_validate_against_openapi_schemas(client, staff_headers):
     created = client.post(
         "/api/requests",
         json={
@@ -114,15 +140,19 @@ def test_response_shapes_match_openapi_required_fields(client, staff_headers):
             "category": "welfare",
             "area": "Bolton",
             "priority": "high",
+            "requester_name": "Alex Example",
         },
     )
     assert created.status_code == 201
-    _assert_object_shape(created.get_json(), REQUEST_REQUIRED)
+    created_body = created.get_json()
+    _validate_against_openapi_schema(created_body, "SupportRequest")
+    assert "requester_name" not in created_body
 
     listed = client.get("/api/requests", headers=staff_headers)
     assert listed.status_code == 200
     assert isinstance(listed.get_json(), list)
-    _assert_object_shape(listed.get_json()[0], REQUEST_REQUIRED)
+    _validate_against_openapi_schema(listed.get_json()[0], "SupportRequest")
+    assert "requester_name" not in listed.get_json()[0]
 
     centre = client.post(
         "/api/centres",
@@ -136,13 +166,13 @@ def test_response_shapes_match_openapi_required_fields(client, staff_headers):
     )
     assert centre.status_code == 201
     centre_body = centre.get_json()
-    _assert_object_shape(centre_body, CENTRE_REQUIRED)
+    _validate_against_openapi_schema(centre_body, "CoolingCentre")
 
     booking = client.post(
         "/api/bookings",
         headers=staff_headers,
         json={
-            "request_id": created.get_json()["id"],
+            "request_id": created_body["id"],
             "centre_id": centre_body["id"],
             "booking_date": "2026-12-04",
             "booking_time": "14:00",
@@ -150,7 +180,11 @@ def test_response_shapes_match_openapi_required_fields(client, staff_headers):
         },
     )
     assert booking.status_code == 201
-    _assert_object_shape(booking.get_json(), BOOKING_REQUIRED)
+    _validate_against_openapi_schema(booking.get_json(), "Booking")
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    _validate_against_openapi_schema(health.get_json(), "HealthStatus")
 
 
 # ---------------------------------------------------------------------------

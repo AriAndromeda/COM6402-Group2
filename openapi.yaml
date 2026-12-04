@@ -7,8 +7,8 @@ info:
   version: 1.0.0
 
 servers:
-  - url: http://127.0.0.1:5000
-    description: Local development
+  - url: /
+    description: Current host (works on any Flask port)
 
 tags:
   - name: Health
@@ -84,6 +84,13 @@ components:
         status:
           type: string
           enum: [new, in progress, completed]
+        requester_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: >
+            Optional US11 requester display name for duplicate matching.
+            Accepted on create only; not included in ordinary list/detail responses.
 
     SupportRequestUpdate:
       type: object
@@ -280,6 +287,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
     post:
       tags: [Support Requests]
       summary: Create a support request (public)
@@ -330,6 +343,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: Not found
           content:
@@ -367,8 +386,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Conflict (e.g. request protected by duplicate history)
           content:
             application/json:
               schema:
@@ -388,8 +419,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Conflict (e.g. request protected by duplicate history)
           content:
             application/json:
               schema:
@@ -413,6 +456,12 @@ paths:
                   $ref: "#/components/schemas/CoolingCentre"
         "401":
           description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
           content:
             application/json:
               schema:
@@ -448,6 +497,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/centres/{centre_id}:
     get:
@@ -471,6 +526,12 @@ paths:
                 $ref: "#/components/schemas/CoolingCentre"
         "401":
           description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
           content:
             application/json:
               schema:
@@ -514,6 +575,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "409":
           description: Conflict (closed centre or insufficient spaces)
           content:
@@ -543,6 +610,12 @@ paths:
                 $ref: "#/components/schemas/Booking"
         "401":
           description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
           content:
             application/json:
               schema:
