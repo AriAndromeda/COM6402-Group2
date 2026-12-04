@@ -183,7 +183,7 @@ def test_merge_keeps_original_data_and_explicitly_releases_one_booking(client, s
     assert client.delete(f"/api/requests/{first}", headers=staff_headers).status_code == 409
     assert client.post(f"/api/requests/{second}/triage", headers=staff_headers).status_code == 409
     for action in ("reject", "abandon"):
-        assert client.post(f"/api/triage-drafts/{draft.id}/{action}", headers=staff_headers).status_code == 409
+        assert client.post(f"/api/triage-drafts/{draft.id}/{action}", headers=staff_headers, json={"revision": 0}).status_code == 409
     assert db.session.get(TriageDraft, draft.id).status == "pending_review"
     final_release = f"/api/requests/{first}/duplicate-history/bookings/{bookings[0].id}/cancel"
     assert client.post(final_release, json={"reason": "Last booking"}, headers=staff_headers).status_code == 409
@@ -525,10 +525,10 @@ def test_inflight_operations_cannot_write_after_a_merge(file_database, monkeypat
         else:
             path = f"/api/triage-drafts/{draft_id}"
             if operation == "draft_edit":
-                response = client.patch(path, headers=headers, json={"priority": "critical"})
+                response = client.patch(path, headers=headers, json={"priority": "critical", "revision": 0})
             else:
                 action = "reject" if operation == "draft_close" else "approve"
-                response = client.post(f"{path}/{action}", headers=headers)
+                response = client.post(f"{path}/{action}", headers=headers, json={"revision": 0})
             expected = "Triage history for a merged original is read-only"
     finally:
         event.remove(file_database, "before_cursor_execute", intercept_write)
@@ -598,7 +598,8 @@ def test_triage_winner_invalidates_merge_review_token(file_database, operation):
     client = app.test_client()
     first, second = submit(client), submit(client)
     draft = TriageDraft(request_id=second, summary="Pending", category="cooling", priority="high",
-                        rationale="Fictional", support_option="Cooling")
+                        rationale="Fictional", support_option="Cooling",
+                        reviewed_request_updated_at=db.session.get(SupportRequest, second).updated_at)
     db.session.add(draft)
     db.session.commit()
     path = f"/api/triage-drafts/{draft.id}"
@@ -612,8 +613,8 @@ def test_triage_winner_invalidates_merge_review_token(file_database, operation):
             if operation == "generation":
                 return worker.post(f"/api/requests/{second}/triage", headers=headers).status_code
             if operation == "edit":
-                return worker.patch(path, headers=headers, json={"priority": "critical"}).status_code
-            return worker.post(f"{path}/{operation}", headers=headers).status_code
+                return worker.patch(path, headers=headers, json={"priority": "critical", "revision": 0}).status_code
+            return worker.post(f"{path}/{operation}", headers=headers, json={"revision": 0}).status_code
 
     def before_merge(conn, cursor, statement, parameters, context, executemany):
         nonlocal triage_won
@@ -649,10 +650,11 @@ def test_triage_approval_reevaluates_new_category_match(client, staff_headers):
     second = submit(client, category="welfare")
     assert client.get(QUEUE, headers=staff_headers).json == []
     draft = TriageDraft(request_id=second, summary="Cooling requested", category="cooling",
-                        priority="high", rationale="Staff assessed the request", support_option="Cooling")
+                        priority="high", rationale="Staff assessed the request", support_option="Cooling",
+                        reviewed_request_updated_at=db.session.get(SupportRequest, second).updated_at)
     db.session.add(draft)
     db.session.commit()
-    assert client.post(f"/api/triage-drafts/{draft.id}/approve", headers=staff_headers).status_code == 200
+    assert client.post(f"/api/triage-drafts/{draft.id}/approve", headers=staff_headers, json={"revision": 0}).status_code == 200
     assert flag_for(client, staff_headers, first, second)["decision"] == "pending"
 
 

@@ -315,6 +315,9 @@ def generate_triage_draft(
             "simulated": bool(llm_result.get("simulated")),
             "is_live": bool(llm_result.get("is_live")),
             "generation_path": generation_path,
+            "attempted_provider": (
+                llm_result.get("provider") if llm_result.get("is_live") else llm_result.get("attempted_provider")
+            ),
         }
     )
     if llm_result.get("fallback_reason"):

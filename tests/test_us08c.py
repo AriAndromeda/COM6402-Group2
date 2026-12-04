@@ -88,6 +88,7 @@ class TestStaffReviewEdit:
             f"/api/triage-drafts/{triage['draft_id']}",
             headers=staff_headers,
             json={
+                "revision": 0,
                 "category": "welfare",
                 "priority": "high",
                 "summary": "Staff-edited summary for review",
@@ -134,7 +135,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={},
+                json={"revision": 0},
             ).status_code
             == 400
         )
@@ -142,7 +143,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"category": "not-a-real-category"},
+                json={"revision": 0, "category": "not-a-real-category"},
             ).status_code
             == 400
         )
@@ -150,7 +151,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"priority": "not-a-priority"},
+                json={"revision": 0, "priority": "not-a-priority"},
             ).status_code
             == 400
         )
@@ -158,7 +159,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"summary": "   "},
+                json={"revision": 0, "summary": "   "},
             ).status_code
             == 400
         )
@@ -166,7 +167,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"rationale": ""},
+                json={"revision": 0, "rationale": ""},
             ).status_code
             == 400
         )
@@ -174,7 +175,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"support_option": "  "},
+                json={"revision": 0, "support_option": "  "},
             ).status_code
             == 400
         )
@@ -182,7 +183,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"incomplete": "yes"},
+                json={"revision": 0, "incomplete": "yes"},
             ).status_code
             == 400
         )
@@ -190,7 +191,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"missing_fields": [1, 2]},
+                json={"revision": 0, "missing_fields": [1, 2]},
             ).status_code
             == 400
         )
@@ -198,7 +199,7 @@ class TestStaffReviewEdit:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"decision_note": 12},
+                json={"revision": 0, "decision_note": 12},
             ).status_code
             == 400
         )
@@ -206,7 +207,7 @@ class TestStaffReviewEdit:
         cleared = client.patch(
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
-            json={"missing_fields": None},
+            json={"revision": 0, "missing_fields": None},
         )
         assert cleared.status_code == 200
         assert cleared.get_json()["draft"]["missing_fields"] == []
@@ -217,11 +218,12 @@ class TestStaffReviewEdit:
         client.post(
             f"/api/triage-drafts/{draft_id}/reject",
             headers=staff_headers,
+            json={"revision": 0},
         )
         resp = client.patch(
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
-            json={"priority": "high"},
+            json={"revision": 1, "priority": "high"},
         )
         assert resp.status_code == 409
 
@@ -239,6 +241,7 @@ class TestApproveAndReject:
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
             json={
+                "revision": 0,
                 "category": "welfare",
                 "priority": "critical",
                 "incomplete": False,
@@ -249,7 +252,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
-            json={"decision_note": "Approved after welfare review"},
+            json={"revision": 1, "decision_note": "Approved after welfare review"},
         )
         assert resp.status_code == 200
         body = resp.get_json()
@@ -283,7 +286,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/reject",
             headers=staff_headers,
-            json={"decision_note": "Not enough evidence"},
+            json={"revision": 0, "decision_note": "Not enough evidence"},
         )
         assert resp.status_code == 200
         body = resp.get_json()
@@ -311,6 +314,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 400
         assert resp.get_json()["applied"] is False
@@ -326,7 +330,7 @@ class TestApproveAndReject:
             client.post(
                 f"/api/triage-drafts/{draft_id}/approve",
                 headers=staff_headers,
-                json={"decision_note": 99},
+                json={"revision": 0, "decision_note": 99},
             ).status_code
             == 400
         )
@@ -334,7 +338,7 @@ class TestApproveAndReject:
             client.post(
                 f"/api/triage-drafts/{draft_id}/reject",
                 headers=staff_headers,
-                json={"decision_note": ["nope"]},
+                json={"revision": 0, "decision_note": ["nope"]},
             ).status_code
             == 400
         )
@@ -346,12 +350,14 @@ class TestApproveAndReject:
             client.post(
                 f"/api/triage-drafts/{draft_id}/approve",
                 headers=staff_headers,
+                json={"revision": 0},
             ).status_code
             == 200
         )
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert resp.status_code == 409
 
@@ -375,6 +381,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 404
 
@@ -399,6 +406,7 @@ class TestApproveAndReject:
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
             json={
+                "revision": 0,
                 "summary": "Enough detail after staff clarification",
                 "category": "cooling",
                 "priority": "high",
@@ -416,6 +424,7 @@ class TestApproveAndReject:
         approved = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert approved.status_code == 200
         db.session.refresh(row)
@@ -436,6 +445,7 @@ class TestApproveAndReject:
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
             json={
+                "revision": 0,
                 "incomplete": False,
                 "missing_fields": [],
             },
@@ -449,6 +459,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert resp.status_code == 400
         body = resp.get_json()
@@ -472,6 +483,7 @@ class TestApproveAndReject:
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
             json={
+                "revision": 0,
                 "summary": suggestion["summary"],
                 "category": suggestion["category"],
                 "priority": suggestion["priority"],
@@ -490,6 +502,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert resp.status_code == 400
         body = resp.get_json()
@@ -575,6 +588,7 @@ class TestApproveAndReject:
             f"/api/triage-drafts/{draft_id}",
             headers=staff_headers,
             json={
+                "revision": 0,
                 "incomplete": False,
                 "missing_fields": ["area"],
             },
@@ -586,6 +600,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert resp.status_code == 400
         assert resp.get_json()["applied"] is False
@@ -622,11 +637,12 @@ class TestApproveAndReject:
         assert draft.applied is False
         assert draft.decided_by_staff_id is None
 
-        # Omitted body remains allowed for approve/reject/abandon.
+        # A decision with the current revision is still available after malformed input.
         assert (
             client.post(
                 f"/api/triage-drafts/{draft_id}/reject",
                 headers=staff_headers,
+                json={"revision": 0},
             ).status_code
             == 200
         )
@@ -651,7 +667,7 @@ class TestApproveAndReject:
             client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=staff_headers,
-                json={"priority": "high", "decision_note": "edit attempt"},
+                json={"revision": 0, "priority": "high", "decision_note": "edit attempt"},
             )
         draft = db.session.get(TriageDraft, draft_id)
         db.session.refresh(draft)
@@ -663,6 +679,7 @@ class TestApproveAndReject:
             client.post(
                 f"/api/triage-drafts/{draft_id}/approve",
                 headers=staff_headers,
+                json={"revision": 0},
             )
         db.session.refresh(draft)
         db.session.refresh(row)
@@ -674,6 +691,7 @@ class TestApproveAndReject:
             client.post(
                 f"/api/triage-drafts/{draft_id}/reject",
                 headers=staff_headers,
+                json={"revision": 0},
             )
         db.session.refresh(draft)
         assert draft.status == "pending_review"
@@ -694,6 +712,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 400
         assert resp.get_json()["applied"] is False
@@ -737,6 +756,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 400
         body = resp.get_json()
@@ -771,6 +791,7 @@ class TestApproveAndReject:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/approve",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 400
         assert resp.get_json()["applied"] is False
@@ -855,6 +876,7 @@ def test_concurrent_approve_and_reject_only_one_wins(us08c_file_db):
             return thread_client.post(
                 f"/api/triage-drafts/{draft_id}/{path}",
                 headers=headers,
+                json={"revision": 0},
             ).status_code
 
     try:
@@ -895,7 +917,7 @@ def test_approve_persists_draft_and_audit_together(client, staff_headers):
     resp = client.post(
         f"/api/triage-drafts/{draft_id}/approve",
         headers=staff_headers,
-        json={"decision_note": "Single transaction check"},
+        json={"revision": 0, "decision_note": "Single transaction check"},
     )
     assert resp.status_code == 200
 
@@ -922,6 +944,7 @@ def test_edit_persists_draft_and_audit_together(client, staff_headers):
         f"/api/triage-drafts/{draft_id}",
         headers=staff_headers,
         json={
+            "revision": 0,
             "priority": "high",
             "decision_note": "Edit transaction check",
         },
@@ -946,9 +969,8 @@ def test_edit_persists_draft_and_audit_together(client, staff_headers):
 def test_concurrent_edit_and_approve_keeps_pending_claim(us08c_file_db):
     """Edit cannot overwrite a draft once approve has claimed it.
 
-    Edit keeps ``pending_review``, so edit-then-approve may yield two 200s.
-    Approve-then-edit must yield edit 409. Either way the draft must not be
-    editable after it is approved.
+    Both actors submit the same revision. A winning edit requires staff
+    to review the new revision before approval.
     """
     client, token = us08c_file_db
     headers = {"Authorization": f"Bearer {token}"}
@@ -984,7 +1006,7 @@ def test_concurrent_edit_and_approve_keeps_pending_claim(us08c_file_db):
             return thread_client.patch(
                 f"/api/triage-drafts/{draft_id}",
                 headers=headers,
-                json={"priority": "critical", "decision_note": "edit race"},
+                json={"revision": 0, "priority": "critical", "decision_note": "edit race"},
             ).status_code
 
     def approve_draft():
@@ -992,7 +1014,7 @@ def test_concurrent_edit_and_approve_keeps_pending_claim(us08c_file_db):
             return thread_client.post(
                 f"/api/triage-drafts/{draft_id}/approve",
                 headers=headers,
-                json={"decision_note": "approve race"},
+                json={"revision": 0, "decision_note": "approve race"},
             ).status_code
 
     try:
@@ -1004,10 +1026,16 @@ def test_concurrent_edit_and_approve_keeps_pending_claim(us08c_file_db):
     finally:
         event.remove(TriageDraft, "load", synchronise_draft_load)
 
-    results = sorted([edit_status, approve_status])
-    assert results in ([200, 200], [200, 409])
-    assert approve_status == 200
-    assert edit_status in (200, 409)
+    assert sorted([edit_status, approve_status]) == [200, 409]
+    if edit_status == 200:
+        refreshed = client.get(f"/api/triage-drafts/{draft_id}", headers=headers).get_json()
+        assert refreshed["status"] == "pending_review"
+        assert refreshed["priority"] == "critical"
+        assert client.post(
+            f"/api/triage-drafts/{draft_id}/approve",
+            headers=headers,
+            json={"revision": refreshed["revision"]},
+        ).status_code == 200
 
     with app.app_context():
         draft = db.session.get(TriageDraft, draft_id)
@@ -1035,7 +1063,7 @@ def test_concurrent_edit_and_approve_keeps_pending_claim(us08c_file_db):
     follow_up = client.patch(
         f"/api/triage-drafts/{draft_id}",
         headers=headers,
-        json={"priority": "low"},
+        json={"revision": 2 if edit_status == 200 else 1, "priority": "low"},
     )
     assert follow_up.status_code == 409
 
