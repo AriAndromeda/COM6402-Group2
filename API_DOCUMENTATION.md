@@ -85,12 +85,25 @@ Optional fields:
 CAPTCHA:
 1. Call `GET /api/captcha` to receive `{ captcha_token, question, expires_in }`.
 2. Include `captcha_token` and `captcha_answer` on `POST /api/requests`.
-3. Tokens are single-use and expire after about 10 minutes.
+3. Tokens are single-use (persisted nonce claim), expire after about 10 minutes,
+   and expired claims are purged from storage.
 4. Failed or missing captcha responses return HTTP 400 with a JSON `error`.
+5. Challenge minting is rate-limited per client IP (HTTP 429 when exceeded).
 
-In automated tests (`TESTING=true`), captcha fields may be omitted unless
-`CAPTCHA_REQUIRED` / `HEATSHIELD_CAPTCHA_REQUIRED` forces enforcement.
-Set `HEATSHIELD_CAPTCHA_SECRET` in real deployments.
+Limitation: the challenge is simple arithmetic and can be solved by
+automation. It is a lightweight bot friction control, not a full anti-abuse
+system. Production deployments should set a strong
+`HEATSHIELD_CAPTCHA_SECRET` and may add a stronger CAPTCHA provider later.
+
+Configuration:
+- `HEATSHIELD_CAPTCHA_SECRET` — required outside development/test.
+- Development/test may use a process-local ephemeral secret (no shared
+  predictable default string).
+- In automated tests (`TESTING=true`), captcha fields may be omitted unless
+  `CAPTCHA_REQUIRED` / `HEATSHIELD_CAPTCHA_REQUIRED` forces enforcement.
+
+Optional US11 field `requester_name` remains compatible with CAPTCHA-protected
+public create.
 
 Example request:
 

@@ -117,6 +117,7 @@ from app.models import (             # noqa: E402
     AuditLog,
     SecurityAuditLog,
     TriageDraft,
+    CaptchaNonce,
 )
 from app.utils import (              # noqa: E402
     ALLOWED_CATEGORIES,

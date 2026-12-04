@@ -3,12 +3,20 @@
 import base64
 import hashlib
 import hmac
+import os
 import time
 
 import pytest
 
-from app import app as flask_app
-from app.utils.captcha import issue_captcha
+from app import CaptchaNonce, app as flask_app, db
+from app.utils import captcha as captcha_utils
+from app.utils.captcha import (
+    ISSUE_RATE_LIMIT,
+    MAX_ANSWER_CHARS,
+    check_issue_rate_limit,
+    issue_captcha,
+    verify_captcha,
+)
 
 
 def _solve_captcha(client):
@@ -17,7 +25,6 @@ def _solve_captcha(client):
     body = challenge.get_json()
     token = body["captcha_token"]
     question = body["question"]
-    # "What is X + Y?"
     parts = question.removeprefix("What is ").removesuffix("?").split(" + ")
     assert len(parts) == 2
     answer = int(parts[0]) + int(parts[1])
@@ -30,6 +37,14 @@ def captcha_required(client):
     flask_app.config["CAPTCHA_REQUIRED"] = True
     yield
     flask_app.config.pop("CAPTCHA_REQUIRED", None)
+
+
+@pytest.fixture(autouse=True)
+def _reset_captcha_extension_state(client):
+    flask_app.extensions.pop("heatshield_captcha_issue_rate", None)
+    flask_app.extensions.pop("heatshield_captcha_ephemeral_secret", None)
+    yield
+    flask_app.extensions.pop("heatshield_captcha_issue_rate", None)
 
 
 def test_get_captcha_returns_question_and_token(client):
@@ -74,6 +89,27 @@ def test_public_create_accepts_valid_captcha(client, captcha_required, staff_hea
     assert response.status_code == 201
     assert response.get_json()["area"] == "Bolton"
 
+    listed = client.get("/api/requests", headers=staff_headers)
+    assert len(listed.get_json()) == 1
+
+
+def test_public_create_with_captcha_and_requester_name_us11(
+    client, captcha_required, staff_headers
+):
+    token, answer = _solve_captcha(client)
+    response = client.post(
+        "/api/requests",
+        json={
+            "description": "Needs cooling support with requester name",
+            "category": "cooling",
+            "area": "Bolton",
+            "requester_name": "Alex Example",
+            "captcha_token": token,
+            "captcha_answer": answer,
+        },
+    )
+    assert response.status_code == 201
+    assert "requester_name" not in response.get_json()
     listed = client.get("/api/requests", headers=staff_headers)
     assert len(listed.get_json()) == 1
 
@@ -123,16 +159,17 @@ def test_captcha_token_cannot_be_reused(client, captcha_required):
     )
     assert second.status_code == 400
     assert second.get_json()["error"] == "captcha_token has already been used"
+    assert db.session.query(CaptchaNonce).count() == 1
 
 
-def test_expired_captcha_token_rejected(client, captcha_required, monkeypatch):
-    challenge = issue_captcha(ttl_seconds=60)
+def test_expired_captcha_token_rejected_and_purged(client, captcha_required):
+    challenge = issue_captcha(flask_app, ttl_seconds=60)
     token = challenge["captcha_token"]
     raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
-    payload, signature = raw.rsplit(":", 1)
+    payload, _signature = raw.rsplit(":", 1)
     left, right, _expires, nonce = payload.split(":")
     expired_payload = f"{left}:{right}:{int(time.time()) - 10}:{nonce}"
-    secret = "heatshield-dev-captcha-secret"
+    secret = flask_app.extensions["heatshield_captcha_ephemeral_secret"]
     expired_sig = hmac.new(
         secret.encode("utf-8"),
         expired_payload.encode("utf-8"),
@@ -141,6 +178,10 @@ def test_expired_captcha_token_rejected(client, captcha_required, monkeypatch):
     expired_token = base64.urlsafe_b64encode(
         f"{expired_payload}:{expired_sig}".encode("utf-8")
     ).decode("ascii")
+
+    # Seed an expired nonce row; verification should purge it.
+    db.session.add(CaptchaNonce(nonce="old-expired-nonce", expires_at=int(time.time()) - 5))
+    db.session.commit()
 
     response = client.post(
         "/api/requests",
@@ -154,6 +195,125 @@ def test_expired_captcha_token_rejected(client, captcha_required, monkeypatch):
     )
     assert response.status_code == 400
     assert response.get_json()["error"] == "captcha_token has expired"
+    assert db.session.get(CaptchaNonce, "old-expired-nonce") is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        True,
+        False,
+        [],
+        {},
+        1.5,
+        "not-a-number",
+        "1" * (MAX_ANSWER_CHARS + 1),
+        " " * 5,
+    ],
+)
+def test_malformed_or_oversized_answers_return_400(
+    client, captcha_required, answer
+):
+    token, _ignored = _solve_captcha(client)
+    response = client.post(
+        "/api/requests",
+        json={
+            "description": "Malformed captcha answer",
+            "category": "welfare",
+            "area": "Bolton",
+            "captcha_token": token,
+            "captcha_answer": answer,
+        },
+    )
+    assert response.status_code == 400
+    assert "captcha_answer" in response.get_json()["error"]
+
+
+def test_oversized_token_rejected_safely(client, captcha_required):
+    response = client.post(
+        "/api/requests",
+        json={
+            "description": "Huge captcha token",
+            "category": "welfare",
+            "area": "Bolton",
+            "captcha_token": "A" * 600,
+            "captcha_answer": "1",
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "captcha_token is invalid"
+
+
+def test_issue_rate_limit_blocks_burst(client):
+    for _ in range(ISSUE_RATE_LIMIT):
+        assert client.get("/api/captcha").status_code == 200
+    limited = client.get("/api/captcha")
+    assert limited.status_code == 429
+    assert "Too many CAPTCHA requests" in limited.get_json()["error"]
+
+
+def test_production_requires_captcha_secret(monkeypatch, client):
+    monkeypatch.setenv("HEATSHIELD_ENV", "production")
+    monkeypatch.delenv("HEATSHIELD_CAPTCHA_SECRET", raising=False)
+    monkeypatch.delenv("HEATSHIELD_ALLOW_INSECURE_CAPTCHA", raising=False)
+    flask_app.config["TESTING"] = False
+    flask_app.extensions.pop("heatshield_captcha_ephemeral_secret", None)
+    try:
+        response = client.get("/api/captcha")
+        assert response.status_code == 503
+        assert "HEATSHIELD_CAPTCHA_SECRET" in response.get_json()["error"]
+    finally:
+        flask_app.config["TESTING"] = True
+
+
+def test_verify_rejects_when_production_secret_missing(monkeypatch, client):
+    monkeypatch.setenv("HEATSHIELD_ENV", "production")
+    monkeypatch.delenv("HEATSHIELD_CAPTCHA_SECRET", raising=False)
+    monkeypatch.delenv("HEATSHIELD_ALLOW_INSECURE_CAPTCHA", raising=False)
+    flask_app.config["TESTING"] = False
+    flask_app.extensions.pop("heatshield_captcha_ephemeral_secret", None)
+    try:
+        ok, error = verify_captcha(flask_app, "token", "1")
+        assert ok is False
+        assert "HEATSHIELD_CAPTCHA_SECRET" in error
+    finally:
+        flask_app.config["TESTING"] = True
+
+
+def test_configured_secret_is_used(monkeypatch, client, captcha_required):
+    monkeypatch.setenv("HEATSHIELD_CAPTCHA_SECRET", "unit-test-captcha-secret")
+    flask_app.extensions.pop("heatshield_captcha_ephemeral_secret", None)
+    token, answer = _solve_captcha(client)
+    raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+    payload, signature = raw.rsplit(":", 1)
+    expected = hmac.new(
+        b"unit-test-captcha-secret",
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    assert hmac.compare_digest(signature, expected)
+
+    response = client.post(
+        "/api/requests",
+        json={
+            "description": "Signed with configured secret",
+            "category": "welfare",
+            "area": "Bolton",
+            "captcha_token": token,
+            "captcha_answer": answer,
+        },
+    )
+    assert response.status_code == 201
+
+
+def test_check_issue_rate_limit_helper_directly(client):
+    for _ in range(ISSUE_RATE_LIMIT):
+        ok, _error = check_issue_rate_limit(flask_app, "203.0.113.10")
+        assert ok is True
+    ok, error = check_issue_rate_limit(flask_app, "203.0.113.10")
+    assert ok is False
+    assert "Too many" in error
 
 
 def test_testing_mode_allows_omitted_captcha_by_default(client, staff_headers):

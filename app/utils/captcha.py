@@ -1,4 +1,11 @@
-"""Signed math CAPTCHA for public support-request submissions."""
+"""Signed math CAPTCHA for public support-request submissions.
+
+Limitations
+-----------
+The challenge is a simple arithmetic puzzle. It slows casual bots but is not
+strong against targeted automation. Pair it with rate limiting and, for
+production hardening, a stronger CAPTCHA provider if needed.
+"""
 
 from __future__ import annotations
 
@@ -7,42 +14,144 @@ import hashlib
 import hmac
 import os
 import secrets
+import threading
 import time
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
+
 DEFAULT_TTL_SECONDS = 10 * 60
+MAX_ANSWER_CHARS = 10
+MAX_TOKEN_CHARS = 512
+ISSUE_RATE_LIMIT = 30  # challenges per IP per rolling minute
+_RATE_LOCK = threading.Lock()
 
 
-def _captcha_secret() -> str:
-    """Secret used to sign captcha tokens (env override for deployments)."""
+def _env_name() -> str:
+    return os.environ.get("HEATSHIELD_ENV", "development").strip().lower()
+
+
+def _is_dev_like(app) -> bool:
+    if app is not None and app.config.get("TESTING"):
+        return True
+    if os.environ.get("HEATSHIELD_ALLOW_INSECURE_CAPTCHA", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return True
+    return _env_name() in ("", "development", "dev", "local", "test")
+
+
+def captcha_secret_status(app) -> tuple[bool, str]:
+    """Return whether CAPTCHA crypto is ready and an error message if not."""
+    configured = os.environ.get("HEATSHIELD_CAPTCHA_SECRET", "").strip()
+    if configured:
+        return True, ""
+    if _is_dev_like(app):
+        return True, ""
+    return (
+        False,
+        "HEATSHIELD_CAPTCHA_SECRET must be set outside development",
+    )
+
+
+def _captcha_secret(app) -> str | None:
+    """Secret used to sign captcha tokens.
+
+    Production/staging require ``HEATSHIELD_CAPTCHA_SECRET``. Development and
+    tests use a process-local ephemeral secret (never a shared predictable
+    default string).
+    """
     configured = os.environ.get("HEATSHIELD_CAPTCHA_SECRET", "").strip()
     if configured:
         return configured
-    # Stable local/dev default — override in real deployments.
-    return "heatshield-dev-captcha-secret"
+    if not _is_dev_like(app):
+        return None
+    return app.extensions.setdefault(
+        "heatshield_captcha_ephemeral_secret",
+        secrets.token_hex(32),
+    )
 
 
-def _sign(payload: str) -> str:
+def _sign(app, payload: str) -> str | None:
+    secret = _captcha_secret(app)
+    if secret is None:
+        return None
     return hmac.new(
-        _captcha_secret().encode("utf-8"),
+        secret.encode("utf-8"),
         payload.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 
 
-def _used_token_store(app) -> set[str]:
-    return app.extensions.setdefault("heatshield_captcha_used", set())
+def _rate_buckets(app) -> dict[str, list[float]]:
+    return app.extensions.setdefault("heatshield_captcha_issue_rate", {})
 
 
-def issue_captcha(*, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict[str, Any]:
+def check_issue_rate_limit(app, client_ip: str | None) -> tuple[bool, str]:
+    """Limit how quickly one client can mint new CAPTCHA challenges."""
+    ip = (client_ip or "unknown").strip() or "unknown"
+    now = time.time()
+    window_start = now - 60
+    with _RATE_LOCK:
+        buckets = _rate_buckets(app)
+        stamps = [ts for ts in buckets.get(ip, []) if ts >= window_start]
+        if len(stamps) >= ISSUE_RATE_LIMIT:
+            buckets[ip] = stamps
+            return False, "Too many CAPTCHA requests; try again shortly"
+        stamps.append(now)
+        buckets[ip] = stamps
+    return True, ""
+
+
+def _purge_expired_nonces(now: int | None = None) -> None:
+    from app.database import db
+    from app.models.captcha_nonce import CaptchaNonce
+
+    cutoff = int(time.time()) if now is None else int(now)
+    (
+        db.session.query(CaptchaNonce)
+        .filter(CaptchaNonce.expires_at < cutoff)
+        .delete(synchronize_session=False)
+    )
+
+
+def _claim_nonce(nonce: str, expires_at: int) -> bool:
+    """Persist a one-time nonce claim. False if already claimed."""
+    from app.database import db
+    from app.models.captcha_nonce import CaptchaNonce
+
+    _purge_expired_nonces()
+    try:
+        db.session.add(CaptchaNonce(nonce=nonce, expires_at=expires_at))
+        db.session.commit()
+        return True
+    except IntegrityError:
+        db.session.rollback()
+        return False
+    except Exception:
+        db.session.rollback()
+        raise
+
+
+def issue_captcha(app, *, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict[str, Any]:
     """Create a short-lived addition challenge and signed token."""
+    ready, error = captcha_secret_status(app)
+    if not ready:
+        raise RuntimeError(error)
+
     left = secrets.randbelow(9) + 1
     right = secrets.randbelow(9) + 1
     nonce = secrets.token_hex(8)
     expires_at = int(time.time()) + max(30, int(ttl_seconds))
     payload = f"{left}:{right}:{expires_at}:{nonce}"
+    signature = _sign(app, payload)
+    if signature is None:
+        raise RuntimeError("HEATSHIELD_CAPTCHA_SECRET must be set outside development")
     token = base64.urlsafe_b64encode(
-        f"{payload}:{_sign(payload)}".encode("utf-8")
+        f"{payload}:{signature}".encode("utf-8")
     ).decode("ascii")
     return {
         "captcha_token": token,
@@ -51,8 +160,10 @@ def issue_captcha(*, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict[str, Any]:
     }
 
 
-def _parse_token(token: str) -> tuple[int, int, int, str] | None:
+def _parse_token(app, token: str) -> tuple[int, int, int, str] | None:
     if not isinstance(token, str) or not token.strip():
+        return None
+    if len(token) > MAX_TOKEN_CHARS:
         return None
     try:
         raw = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
@@ -63,7 +174,8 @@ def _parse_token(token: str) -> tuple[int, int, int, str] | None:
     if len(parts) != 2:
         return None
     payload, signature = parts
-    if not hmac.compare_digest(signature, _sign(payload)):
+    expected = _sign(app, payload)
+    if expected is None or not hmac.compare_digest(signature, expected):
         return None
 
     fields = payload.split(":")
@@ -76,34 +188,58 @@ def _parse_token(token: str) -> tuple[int, int, int, str] | None:
         expires_at = int(expires_s)
     except ValueError:
         return None
-    if not nonce:
+    if not nonce or len(nonce) > 64:
         return None
     return left, right, expires_at, nonce
 
 
+def _normalise_answer(answer: Any) -> tuple[str | None, str]:
+    """Return (answer_text, error). Never raises on malformed input."""
+    if isinstance(answer, bool) or answer is None:
+        return None, "captcha_answer is required"
+    if isinstance(answer, int):
+        answer_text = str(answer)
+    elif isinstance(answer, str):
+        answer_text = answer.strip()
+    else:
+        return None, "captcha_answer is incorrect"
+
+    if not answer_text:
+        return None, "captcha_answer is required"
+    if len(answer_text) > MAX_ANSWER_CHARS:
+        return None, "captcha_answer is incorrect"
+    if not answer_text.isdigit():
+        return None, "captcha_answer is incorrect"
+    return answer_text, ""
+
+
 def verify_captcha(app, token: Any, answer: Any) -> tuple[bool, str]:
     """Validate a captcha answer. On success the token cannot be reused."""
-    parsed = _parse_token(token if isinstance(token, str) else "")
+    ready, error = captcha_secret_status(app)
+    if not ready:
+        return False, error
+
+    if not isinstance(token, str):
+        return False, "captcha_token is invalid"
+
+    parsed = _parse_token(app, token)
     if parsed is None:
         return False, "captcha_token is invalid"
 
     left, right, expires_at, nonce = parsed
-    if expires_at < int(time.time()):
+    now = int(time.time())
+    if expires_at < now:
+        _purge_expired_nonces(now)
         return False, "captcha_token has expired"
 
-    used = _used_token_store(app)
-    if nonce in used:
-        return False, "captcha_token has already been used"
-
-    if isinstance(answer, bool) or not isinstance(answer, (str, int)):
-        return False, "captcha_answer is required"
-    answer_text = str(answer).strip()
-    if not answer_text.isdigit():
-        return False, "captcha_answer is incorrect"
+    answer_text, answer_error = _normalise_answer(answer)
+    if answer_text is None:
+        return False, answer_error
     if int(answer_text) != left + right:
         return False, "captcha_answer is incorrect"
 
-    used.add(nonce)
+    if not _claim_nonce(nonce, expires_at):
+        return False, "captcha_token has already been used"
     return True, ""
 
 
