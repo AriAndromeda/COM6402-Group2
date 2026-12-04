@@ -85,6 +85,7 @@ class TestLlmCredentialSafety:
         assert "api_key" not in status
         assert status["configured"] is True
         assert status["provider"] == "openai"
+        assert status["availability"] == "not_configured"
         assert "privacy_note" in status
 
     def test_generate_error_redacts_api_key(self):
@@ -215,6 +216,36 @@ class TestLlmRateLimitAndErrors:
         assert SECRET_KEY not in str(result)
         assert mock_post.called
 
+    def test_runtime_availability_tracks_failure_and_recovery(self):
+        adapter = LlmAdapter(
+            LlmConfig(
+                provider="openai",
+                api_key=SECRET_KEY,
+                allow_external=True,
+            )
+        )
+        failed_response = MagicMock(status_code=503)
+        recovered_response = MagicMock(status_code=200)
+        recovered_response.json.return_value = {
+            "choices": [{"message": {"content": "Recovered response."}}]
+        }
+
+        with patch(
+            "llm_adapter.requests.post",
+            side_effect=[failed_response, recovered_response],
+        ) as mock_post:
+            assert adapter.public_status()["availability"] == "unknown"
+            failed_result = adapter.generate("fictional failure test")
+            failed_status = adapter.public_status()
+            recovered_result = adapter.generate("fictional recovery test")
+            recovered_status = adapter.public_status()
+
+        assert failed_result["mode"] == "mock"
+        assert failed_status["availability"] == "unavailable"
+        assert recovered_result["mode"] == "live"
+        assert recovered_status["availability"] == "available"
+        assert mock_post.call_count == 2
+
 
 class TestLlmPromptValidation:
     def test_empty_prompt_raises(self):
@@ -243,6 +274,7 @@ class TestLlmApiEndpoints:
         assert resp.status_code == 200
         data = resp.get_json()
         assert data["provider"] == "mock"
+        assert data["availability"] == "not_configured"
         assert "api_key" not in data
         assert "privacy_note" in data
         assert SECRET_KEY not in str(data)

@@ -207,6 +207,13 @@ components:
           minimum: 1
         status:
           type: string
+        mode:
+          type: string
+          description: >
+            Present on create responses. `normal` when live AI is configured
+            and currently available; otherwise `manual`. Bookings never call
+            the LLM — this is an adapter-status hint for staff tooling.
+          enum: [normal, manual]
 
     BookingCreate:
       type: object

@@ -666,6 +666,7 @@ class TestUs07bSearchableQueue:
         mock_get.side_effect = [
             self.sample_requests,  # metrics + queue
             [],  # centres
+            {"mode": "live"},  # AI configuration status
         ]
 
         response = self.render_as_staff(self.factory.get("/"))
@@ -683,6 +684,7 @@ class TestUs07bSearchableQueue:
             self.sample_requests,  # metrics (unfiltered)
             [self.sample_requests[0]],  # queue filtered by q
             [],  # centres
+            {"mode": "live", "availability": "available"},  # AI status
         ]
 
         response = self.render_as_staff(
@@ -729,6 +731,7 @@ class TestUs07bSearchableQueue:
             self.sample_requests,  # metrics (unfiltered)
             [self.sample_requests[0]],  # Flask already applied status/area/q
             [],  # centres
+            {"mode": "live"},  # AI configuration status
         ]
 
         request = self.factory.get(
@@ -754,6 +757,7 @@ class TestUs07bSearchableQueue:
             self.sample_requests,
             [],  # filtered queue empty
             [],  # centres
+            {"mode": "live"},  # AI configuration status
         ]
 
         request = self.factory.get("/", data={"status": "completed", "area": "Liverpool"})

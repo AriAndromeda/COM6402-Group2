@@ -113,7 +113,21 @@ def create_booking():
         # US06 + US08d: Commit capacity, booking and audit atomically.
         db.session.commit()
 
-        return jsonify(booking.to_dict()), 201
+        result = booking.to_dict()
+        # Bookings are always staff-managed; report normal mode only after a live
+        # generation has succeeded. Status failures must never block booking.
+        result["mode"] = "manual"
+        try:
+            import llm_adapter as _llm_mod
+            status = _llm_mod.get_adapter().public_status()
+            if (
+                status.get("mode") == "live"
+                and status.get("availability") == "available"
+            ):
+                result["mode"] = "normal"
+        except Exception:  # noqa: BLE001
+            pass
+        return jsonify(result), 201
 
     except Exception:
         db.session.rollback()
