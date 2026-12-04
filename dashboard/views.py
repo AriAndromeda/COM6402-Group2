@@ -359,7 +359,11 @@ def index(request):
         if centres_unavailable:
             data_unavailable = True
             centres = []
-        ai_status = _get_json("/llm/status", token=api_token)
+        try:
+            ai_status = _get_json("/llm/status", token=api_token)
+        except (FlaskApiNotFound, FlaskApiUnavailable):
+            # Dashboard stays up when AI status cannot be checked.
+            ai_status = None
     except FlaskApiAuthError as exc:
         raise PermissionDenied(
             "Staff API credentials were rejected by the support service."
