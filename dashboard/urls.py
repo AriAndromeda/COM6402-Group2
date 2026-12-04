@@ -38,6 +38,11 @@ urlpatterns = [
         ),
         name="login",
     ),
+    path(
+        "logout/",
+        auth_views.LogoutView.as_view(next_page="dashboard:login"),
+        name="logout",
+    ),
 
     path(
         "requests/<int:request_id>/",

@@ -389,7 +389,36 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get("/")
 
         self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Sign out")
+        self.assertContains(response, 'action="/logout/"')
 
+    def test_staff_sign_out_ends_session_and_returns_to_login(self):
+        """Staff Sign out clears the Django session and returns to /login/."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        self.assertIn("_auth_user_id", self.client.session)
+
+        logout = reverse("dashboard:logout")
+        self.assertEqual(self.client.get(logout).status_code, 405)
+
+        response = self.client.post(logout)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], reverse("dashboard:login"))
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+        follow_up = self.client.get("/")
+        self.assertEqual(follow_up.status_code, 302)
+        self.assertIn("/login/", follow_up["Location"])
+
+    def test_staff_sign_out_requires_csrf_token(self):
+        """Reject staff logout without a valid CSRF token."""
+        self.user.groups.add(self.group)
+        csrf_client = self.client_class(enforce_csrf_checks=True)
+        csrf_client.force_login(self.user)
+
+        response = csrf_client.post(reverse("dashboard:logout"))
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("_auth_user_id", csrf_client.session)
 
     @patch("dashboard.views._get_json")
     def test_dashboard_links_to_request_details(self, mock_get):

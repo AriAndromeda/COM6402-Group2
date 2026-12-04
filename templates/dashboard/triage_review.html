@@ -23,7 +23,16 @@
 </head>
 <body>
 <main>
-    <a href="{% url 'dashboard:request_detail' request_id %}">Back to request {{ request_id }}</a>
+    <p>
+        <a href="{% url 'dashboard:request_detail' request_id %}">Back to request {{ request_id }}</a>
+        {% if user.is_authenticated %}
+        ·
+        <form method="post" action="{% url 'dashboard:logout' %}" style="display:inline;">
+            {% csrf_token %}
+            <button type="submit">Sign out</button>
+        </form>
+        {% endif %}
+    </p>
     <h1>Triage review for request {{ request_id }}</h1>
     <p>Recommendations require staff review. Saving an assessment leaves the request unchanged.
         Applying an assessment updates its category and priority.</p>
