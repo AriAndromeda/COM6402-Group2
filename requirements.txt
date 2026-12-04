@@ -1,5 +1,7 @@
 Flask
 Flask-SQLAlchemy
+flask-swagger-ui
+PyYAML
 pytest
 pytest-django==4.14.0
 pytest-cov

@@ -54,10 +54,12 @@ def create_app(config_overrides=None):
         bookings_bp,
         captcha_bp,
         centres_bp,
+        docs_bp,
         duplicates_bp,
         llm_bp,
         requests_bp,
         supervisor_bp,
+        swagger_ui_bp,
     )
 
     app.register_blueprint(requests_bp)
@@ -65,6 +67,8 @@ def create_app(config_overrides=None):
     app.register_blueprint(bookings_bp)
     app.register_blueprint(duplicates_bp)
     app.register_blueprint(captcha_bp)
+    app.register_blueprint(docs_bp)
+    app.register_blueprint(swagger_ui_bp)
     app.register_blueprint(supervisor_bp)
     app.register_blueprint(llm_bp)
 

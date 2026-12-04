@@ -99,7 +99,7 @@ If you prefer to start services individually:
 #### 1. Install dependencies
 
 ```bash
-python -m pip install flask flask-sqlalchemy pytest django requests cryptography
+python -m pip install flask flask-sqlalchemy flask-swagger-ui PyYAML pytest django requests cryptography
 ```
 
 Or use the project's virtual environment (recommended):
@@ -121,6 +121,9 @@ PORT=5001 python app.py
 ```
 
 Flask serves on `http://127.0.0.1:<port>` with debug mode enabled. The database (`heatshield.db`) is created automatically on first run.
+
+Interactive API docs (Swagger UI) are at `http://127.0.0.1:<port>/api/docs/`
+(OpenAPI source: `openapi.yaml`, also served at `/api/openapi.json`).
 
 #### 3. Start Django Dashboard
 
@@ -162,6 +165,7 @@ python -m pytest tests/ dashboard/tests.py -v
 | File | Coverage |
 |---|---|
 | `tests/test_bookings.py` | Flask API – CRUD, validation, filtering, error handling (82 assertions) |
+| `tests/test_api_thorough.py` | OpenAPI/Swagger docs + end-to-end API flows, auth matrix, contract shapes |
 | `dashboard/tests.py` | Django dashboard – metric counts, centre utilisation, empty data, API failure handling (7 tests) |
 | `tests/test_us19.py` | Security testing – input sanitisation, generic errors, encryption at rest, security event logging (22 tests) |
 
@@ -237,11 +241,16 @@ The following operations require an authorised staff account:
 - DELETE `/api/requests/<id>`
 - GET/POST `/api/centres` and GET `/api/centres/<id>`
 - POST `/api/bookings` and GET `/api/bookings/<id>`
+- POST `/api/requests/<id>/triage` (AI draft generation)
+- PATCH `/api/triage-drafts/<id>` and approve/reject/abandon
 
 Supported roles are `staff` and `supervisor`.
 
 Requests without valid authentication return HTTP 401.
 Authenticated users without sufficient permissions receive HTTP 403.
+
+AI triage approve/reject is staff-only and writes an audit
+record with staff identity, action, resource and timestamp.
 
 ### Authentication Header
 

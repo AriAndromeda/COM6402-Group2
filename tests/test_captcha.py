@@ -220,6 +220,9 @@ def test_expired_captcha_token_rejected_and_purged(client, captcha_required):
         "not-a-number",
         "1" * (MAX_ANSWER_CHARS + 1),
         " " * 5,
+        "²",  # Unicode digit; isdigit() True but int() raises ValueError
+        "١٢",  # Arabic-Indic digits — reject non-ASCII answers
+        "4²",
     ],
 )
 def test_malformed_or_oversized_answers_return_400(
@@ -238,6 +241,23 @@ def test_malformed_or_oversized_answers_return_400(
     )
     assert response.status_code == 400
     assert "captcha_answer" in response.get_json()["error"]
+
+
+def test_unicode_digit_answer_does_not_500(client, captcha_required):
+    """Regression: Unicode digits must 400, never raise into a 500."""
+    token, _ignored = _solve_captcha(client)
+    response = client.post(
+        "/api/requests",
+        json={
+            "description": "Unicode digit captcha answer",
+            "category": "welfare",
+            "area": "Bolton",
+            "captcha_token": token,
+            "captcha_answer": "⁷",
+        },
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "captcha_answer is incorrect"
 
 
 def test_oversized_token_rejected_safely(client, captcha_required):

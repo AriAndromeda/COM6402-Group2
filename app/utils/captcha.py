@@ -213,7 +213,9 @@ def _normalise_answer(answer: Any) -> tuple[str | None, str]:
         return None, "captcha_answer is required"
     if len(answer_text) > MAX_ANSWER_CHARS:
         return None, "captcha_answer is incorrect"
-    if not answer_text.isdigit():
+    # Require ASCII decimal digits only. str.isdigit() accepts Unicode digits
+    # (e.g. superscripts) that int() cannot convert and would raise ValueError.
+    if not answer_text.isascii() or not answer_text.isdigit():
         return None, "captcha_answer is incorrect"
     return answer_text, ""
 
