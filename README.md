@@ -236,11 +236,16 @@ The following operations require an authorised staff account:
 - DELETE `/api/requests/<id>`
 - GET/POST `/api/centres` and GET `/api/centres/<id>`
 - POST `/api/bookings` and GET `/api/bookings/<id>`
+- POST `/api/requests/<id>/triage` (AI draft generation)
+- PATCH `/api/triage-drafts/<id>` and approve/reject/abandon
 
 Supported roles are `staff` and `supervisor`.
 
 Requests without valid authentication return HTTP 401.
 Authenticated users without sufficient permissions receive HTTP 403.
+
+AI triage approve/reject is staff-only and writes an audit
+record with staff identity, action, resource and timestamp.
 
 ### Authentication Header
 
