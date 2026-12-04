@@ -20,12 +20,15 @@ def test_retired_original_keeps_readable_triage_but_rejects_writes(client, staff
     if action == "generate":
         denied = client.post(f"/api/requests/{second}/triage", headers=staff_headers)
     elif action == "edit":
-        denied = client.patch(path, headers=staff_headers, json={"priority": "critical"})
+        denied = client.patch(path, headers=staff_headers, json={"priority": "critical", "revision": 0})
     else:
-        denied = client.post(f"{path}/{action}", headers=staff_headers)
+        denied = client.post(f"{path}/{action}", headers=staff_headers, json={"revision": 0})
     assert denied.status_code == 409
     assert client.get(path, headers=staff_headers).json == original
-    assert client.get(f"/api/requests/{second}/triage/drafts", headers=staff_headers).json["drafts"] == [original]
+    listing = client.get(f"/api/requests/{second}/triage/drafts", headers=staff_headers)
+    assert listing.status_code == 200
+    [listed] = listing.json["drafts"]
+    assert listed == original | {"request_review_current": True}
     assert [row["id"] for row in client.get("/api/requests", headers=staff_headers).json] == [first]
 
 
