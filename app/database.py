@@ -33,6 +33,10 @@ def init_db():
                 "decided_by_staff_id": "INTEGER",
                 "decided_at": "DATETIME",
                 "decision_note": "TEXT",
+                "origin": "VARCHAR(12) DEFAULT 'ai' NOT NULL",
+                "original_snapshot": "TEXT",
+                "reviewed_request_updated_at": "DATETIME",
+                "revision": "INTEGER DEFAULT 0 NOT NULL",
             },
         }
         inspector = inspect(connection)

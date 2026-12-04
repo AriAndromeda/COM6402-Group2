@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Triage review | Heat Shield</title>
+    <style>
+        body { margin: 0; background: #f0f4f8; color: #1a202c; font: 1rem system-ui, sans-serif; }
+        main { max-width: 65rem; margin: 2rem auto; padding: 0 1rem; }
+        article, details { background: white; border-radius: .5rem; padding: 1rem; margin: 1rem 0; }
+        .comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1.5rem; }
+        .comparison section { min-width: 0; overflow-wrap: anywhere; }
+        dt { font-weight: 600; }
+        dd { margin: 0 0 .5rem; white-space: pre-wrap; }
+        label, textarea, select { display: block; }
+        label { margin-top: .6rem; }
+        textarea, select { box-sizing: border-box; width: 100%; padding: .35rem; }
+        textarea { min-height: 3.5rem; }
+        button { background: #145a8d; color: white; padding: .5rem .75rem; border: 0; border-radius: .3rem; margin: .7rem .25rem .25rem 0; }
+        a { color: #145a8d; }
+        [role="alert"] { color: #a12020; }
+    </style>
+</head>
+<body>
+<main>
+    <a href="{% url 'dashboard:request_detail' request_id %}">Back to request {{ request_id }}</a>
+    <h1>Triage review for request {{ request_id }}</h1>
+    <p>Recommendations require staff review. Saving an assessment leaves the request unchanged.
+        Applying an assessment updates its category and priority.</p>
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    {% if medical_block %}
+        <section aria-label="Medical advice limitation">
+            <p>{{ medical_block.disclaimer }}</p>
+            <ul>
+                {% for service in medical_block.redirects %}
+                    <li>
+                        {% if service.url %}<a href="{{ service.url }}">{{ service.name }}</a>{% else %}{{ service.name }}{% endif %}
+                        {% if service.contact and service.contact not in service.name %} ({{ service.contact }}){% endif %}
+                        {{ service.note }}
+                    </li>
+                {% endfor %}
+            </ul>
+        </section>
+    {% endif %}
+    {% if request_retired %}
+        <p>Triage history for this merged original is read-only. Use the active request for new assessments.</p>
+        <p><a href="{% url 'dashboard:duplicate_history' request_id %}">Find the active request in linked submissions</a></p>
+    {% else %}
+    <form method="post">
+        {% csrf_token %}
+        <button name="action" value="generate">Generate AI recommendation</button>
+    </form>
+    <details>
+        <summary>Write a staff assessment without AI</summary>
+        <form method="post">
+            {% csrf_token %}
+            {% include "dashboard/triage_fields.html" with prefix="manual" %}
+            <button name="action" value="manual">Save staff assessment</button>
+        </form>
+    </details>
+    {% endif %}
+    {% for draft in drafts %}
+        <article>
+            <h2>Draft {{ draft.id }} · {{ draft.status_label|capfirst }}</h2>
+            <div class="comparison">
+                <section>
+                    <h3>Original AI recommendation</h3>
+                    {% if draft.origin == "staff" %}
+                        <p>Staff-authored assessment.</p>
+                    {% elif draft.original_snapshot_state == "unreadable" %}
+                        <p>The stored original recommendation could not be read. Reject or abandon this draft and write a new staff assessment.</p>
+                    {% elif not draft.original_recommendation %}
+                        <p>Original recommendation unavailable for this legacy draft.</p>
+                    {% else %}
+                        {% with original=draft.original_recommendation %}
+                            {% if original.source == "simulation" %}<p>Simulated recommendation.</p>{% endif %}
+                            {% if original.source == "structured_fallback" %}<p>Rule-based fallback recommendation.</p>{% endif %}
+                            {% if original.source == "live" %}<p>Live AI recommendation. Staff review required.</p>{% endif %}
+                            {% if original.attempted_provider %}<p>Provider contacted: {{ original.attempted_provider }}.</p>{% endif %}
+                            {% if original.medical_content_redacted %}
+                                <p>Clinical AI content was removed before this recommendation was saved. Write your own assessment before applying it.</p>
+                            {% endif %}
+                            {% if original.incomplete %}<p>Insufficient information for a reliable AI recommendation.</p>{% endif %}
+                            {% if original.missing_fields %}
+                                <p>Missing request details: {{ original.missing_fields|join:", " }}.</p>
+                            {% endif %}
+                            {% if draft.limitation %}<p>{{ draft.limitation }}</p>{% endif %}
+                            {% include "dashboard/triage_summary.html" with assessment=original %}
+                        {% endwith %}
+                    {% endif %}
+                </section>
+                <section>
+                    <h3>Working assessment</h3>
+                    {% if draft.status == "pending_review" and not request_retired %}
+                        {% if draft.request_review_current is False %}
+                            <p>This draft does not match the current request. Review the confirmed request and save a new assessment before applying a decision.</p>
+                        {% endif %}
+                        <form method="post">
+                            {% csrf_token %}
+                            <input type="hidden" name="draft_id" value="{{ draft.id }}">
+                            <input type="hidden" name="revision" value="{{ draft.revision }}">
+                            {% include "dashboard/triage_fields.html" with assessment=draft prefix=draft.id %}
+                            {% if draft.generation_path == "incomplete_guard" or draft.original_recommendation.medical_content_redacted %}
+                                <p>Replace the placeholder summary, rationale and support option with your own assessment, or use the staff assessment form.</p>
+                            {% endif %}
+                            {% if draft.incomplete or draft.missing_fields %}
+                                <label><input type="checkbox" name="info_confirmed"> I have resolved the missing information in this assessment.</label>
+                            {% endif %}
+                            <button name="action" value="save">Save assessment</button>
+                        </form>
+                        <form method="post">
+                            {% csrf_token %}
+                            <input type="hidden" name="draft_id" value="{{ draft.id }}">
+                            <input type="hidden" name="revision" value="{{ draft.revision }}">
+                            {% if draft.original_snapshot_state != "unreadable" and draft.request_review_current is not False %}
+                                <button name="action" value="approve">Apply saved assessment</button>
+                            {% endif %}
+                            <button name="action" value="reject">Reject draft</button>
+                            <button name="action" value="abandon">Abandon draft</button>
+                        </form>
+                    {% else %}
+                        {% include "dashboard/triage_summary.html" with assessment=draft %}
+                    {% endif %}
+                </section>
+            </div>
+        </article>
+    {% empty %}
+        {% if not error %}<p>No triage assessments have been saved for this request.</p>{% endif %}
+    {% endfor %}
+</main>
+</body>
+</html>

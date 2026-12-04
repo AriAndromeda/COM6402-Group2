@@ -162,6 +162,7 @@ class TestDraftIsolation:
         resp = client.post(
             f"/api/triage-drafts/{draft_id}/reject",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 200
         body = resp.get_json()
@@ -194,6 +195,7 @@ class TestDraftIsolation:
         resp = client.post(
             f"/api/triage-drafts/{triage['draft_id']}/abandon",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert resp.status_code == 200
         body = resp.get_json()
@@ -218,10 +220,12 @@ class TestDraftIsolation:
         client.post(
             f"/api/triage-drafts/{triage['draft_id']}/abandon",
             headers=staff_headers,
+            json={"revision": 0},
         )
         resp = client.post(
             f"/api/triage-drafts/{triage['draft_id']}/reject",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert resp.status_code == 409
         assert resp.get_json()["applied"] is False
@@ -267,11 +271,11 @@ class TestDraftIsolation:
         ).get_json()
         draft = db.session.get(TriageDraft, triage["draft_id"])
 
-        first, changed = _close_triage_draft(draft, "rejected")
+        first, changed = _close_triage_draft(draft, "rejected", revision=0)
         assert changed is True
         assert first.status == "rejected"
 
-        second, second_changed = _close_triage_draft(draft, "abandoned")
+        second, second_changed = _close_triage_draft(draft, "abandoned", revision=1)
         assert second_changed is None
         assert second.status == "rejected"
 
@@ -287,6 +291,7 @@ class TestDraftIsolation:
         first = client.post(
             f"/api/triage-drafts/{draft_id}/reject",
             headers=staff_headers,
+            json={"revision": 0},
         )
         assert first.status_code == 200
         assert first.get_json()["changed"] is True
@@ -294,6 +299,7 @@ class TestDraftIsolation:
         second = client.post(
             f"/api/triage-drafts/{draft_id}/reject",
             headers=staff_headers,
+            json={"revision": 1},
         )
         assert second.status_code == 200
         body = second.get_json()
@@ -404,6 +410,7 @@ def test_concurrent_reject_and_abandon_only_one_wins(us08b_file_db):
             return thread_client.post(
                 f"/api/triage-drafts/{draft_id}/{path}",
                 headers=headers,
+                json={"revision": 0},
             ).status_code
 
     try:
