@@ -326,13 +326,12 @@ def index(request):
         if centres_unavailable:
             data_unavailable = True
             centres = []
+        ai_status = _get_json("/llm/status", token=api_token)
     except FlaskApiAuthError as exc:
         raise PermissionDenied(
             "Staff API credentials were rejected by the support service."
         ) from exc
 
-
-    ai_status = _get_json("/llm/status")
     if not isinstance(ai_status, dict) or ai_status.get("mode") not in ("mock", "live"):
         ai_notice_reason = "unknown"
     elif ai_status.get("mode") != "live" or ai_status.get("availability") == "not_configured":

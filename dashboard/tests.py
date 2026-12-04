@@ -684,6 +684,7 @@ class TestUs07bSearchableQueue:
             self.sample_requests,  # metrics (unfiltered)
             [self.sample_requests[0]],  # queue filtered by q
             [],  # centres
+            {"mode": "live", "availability": "available"},  # AI status
         ]
 
         response = self.render_as_staff(
