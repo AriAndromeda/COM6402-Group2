@@ -335,6 +335,23 @@ class TestUS04aCreateRequests:
         assert resp.status_code == 400
         assert resp.json["error"] == "Cannot set status"
 
+    @pytest.mark.parametrize("status_value", ["new", "NEW", "", None, "completed"])
+    def test_public_create_rejects_any_status_field(
+        self, client: FlaskClient, status_value
+    ):
+        """Even 'new' / null / blank status must be set by the server, not the client."""
+        resp = client.post(
+            "/api/requests",
+            json={
+                "description": "Status must be server-owned",
+                "category": "welfare",
+                "area": "Bolton",
+                "status": status_value,
+            },
+        )
+        assert resp.status_code == 400
+        assert resp.json["error"] == "Cannot set status"
+
     # --- AC item 5: Test valid create and invalid/missing-field cases
 
     def test_create_all_categories(self, client: FlaskClient):
@@ -734,6 +751,162 @@ class TestDeleteRequests:
         assert db.session.scalars(
             db.select(Booking).where(Booking.request_id == request_id)
         ).all() == []
+
+    def test_delete_removes_non_confirmed_bookings_without_restoring_capacity(
+        self, client: FlaskClient, staff_headers: dict[str, str]
+    ):
+        """Cancelled/demo bookings are removed as orphans but do not free spaces."""
+        from app import Booking, CoolingCentre, SupportRequest, db
+
+        created = client.post(
+            "/api/requests",
+            json={
+                "description": "Cancelled booking cleanup",
+                "category": "cooling",
+                "area": "Bolton",
+            },
+        )
+        request_id = created.json["id"]
+        centre = CoolingCentre(
+            name="Cancel Hall",
+            area="Bolton",
+            capacity=10,
+            spaces_available=6,
+            status="open",
+        )
+        db.session.add(centre)
+        db.session.flush()
+        db.session.add(
+            Booking(
+                request_id=request_id,
+                centre_id=centre.id,
+                booking_date="2030-07-02",
+                booking_time="11:00",
+                spaces_required=2,
+                status="cancelled",
+            )
+        )
+        db.session.commit()
+        centre_id = centre.id
+
+        deleted = client.delete(
+            f"/api/requests/{request_id}",
+            headers=staff_headers,
+        )
+        assert deleted.status_code == 204
+        assert db.session.get(CoolingCentre, centre_id).spaces_available == 6
+        assert db.session.get(SupportRequest, request_id) is None
+        assert db.session.scalars(
+            db.select(Booking).where(Booking.request_id == request_id)
+        ).all() == []
+
+    def test_delete_releases_only_confirmed_when_mixed_bookings_exist(
+        self, client: FlaskClient, staff_headers: dict[str, str]
+    ):
+        """Confirmed bookings restore capacity; cancelled ones are only deleted."""
+        from app import Booking, CoolingCentre, db
+
+        created = client.post(
+            "/api/requests",
+            json={
+                "description": "Mixed booking delete",
+                "category": "cooling",
+                "area": "Bolton",
+            },
+        )
+        request_id = created.json["id"]
+        centre = CoolingCentre(
+            name="Mixed Hall",
+            area="Bolton",
+            capacity=12,
+            spaces_available=7,
+            status="open",
+        )
+        db.session.add(centre)
+        db.session.flush()
+        db.session.add_all(
+            [
+                Booking(
+                    request_id=request_id,
+                    centre_id=centre.id,
+                    booking_date="2030-07-03",
+                    booking_time="09:00",
+                    spaces_required=3,
+                    status="confirmed",
+                ),
+                Booking(
+                    request_id=request_id,
+                    centre_id=centre.id,
+                    booking_date="2030-07-03",
+                    booking_time="14:00",
+                    spaces_required=2,
+                    status="cancelled",
+                ),
+            ]
+        )
+        db.session.commit()
+        centre_id = centre.id
+
+        deleted = client.delete(
+            f"/api/requests/{request_id}",
+            headers=staff_headers,
+        )
+        assert deleted.status_code == 204
+        assert db.session.get(CoolingCentre, centre_id).spaces_available == 10
+        assert db.session.scalars(
+            db.select(Booking).where(Booking.request_id == request_id)
+        ).all() == []
+
+    def test_delete_aborts_when_confirmed_booking_capacity_is_inconsistent(
+        self, client: FlaskClient, staff_headers: dict[str, str]
+    ):
+        """Do not delete the request if restoring capacity would overflow the centre."""
+        from app import Booking, CoolingCentre, SupportRequest, db
+
+        created = client.post(
+            "/api/requests",
+            json={
+                "description": "Inconsistent capacity delete",
+                "category": "cooling",
+                "area": "Bolton",
+            },
+        )
+        request_id = created.json["id"]
+        centre = CoolingCentre(
+            name="Overflow Hall",
+            area="Bolton",
+            capacity=10,
+            spaces_available=10,
+            status="open",
+        )
+        db.session.add(centre)
+        db.session.flush()
+        db.session.add(
+            Booking(
+                request_id=request_id,
+                centre_id=centre.id,
+                booking_date="2030-07-04",
+                booking_time="16:00",
+                spaces_required=3,
+                status="confirmed",
+            )
+        )
+        db.session.commit()
+        centre_id = centre.id
+
+        deleted = client.delete(
+            f"/api/requests/{request_id}",
+            headers=staff_headers,
+        )
+        assert deleted.status_code == 409
+        assert "capacity is inconsistent" in deleted.json["error"]
+        assert db.session.get(SupportRequest, request_id) is not None
+        assert db.session.get(CoolingCentre, centre_id).spaces_available == 10
+        assert len(
+            db.session.scalars(
+                db.select(Booking).where(Booking.request_id == request_id)
+            ).all()
+        ) == 1
 
 
 # ======================================================================

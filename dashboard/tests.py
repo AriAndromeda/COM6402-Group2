@@ -266,6 +266,39 @@ class US07cRequestDetailTests(TestCase):
         self.assertEqual(response.status_code, 404)
 
     @patch("dashboard.views._get_json")
+    def test_flask_unavailable_shows_friendly_page_not_404(self, mock_get):
+        """When Flask is down, keep a usable detail page instead of a hard 404."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        mock_get.return_value = None
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Support Request #1")
+        self.assertContains(response, "temporarily unavailable")
+        self.assertNotContains(response, "Update Request Status")
+        self.assertEqual(response["Cache-Control"], "max-age=0, no-cache, no-store, must-revalidate, private")
+
+    @patch("dashboard.views._get_json")
+    @patch("dashboard.views.update_request_status")
+    def test_flask_unavailable_after_failed_status_update_keeps_error(
+        self, mock_update, mock_get
+    ):
+        """POST failures still surface when the follow-up GET cannot reach Flask."""
+        self.user.groups.add(self.group)
+        self.client.force_login(self.user)
+        mock_update.return_value = (False, "Invalid request status.")
+        mock_get.return_value = None
+
+        response = self.client.post(self.url, {"status": "invalid"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Invalid request status.")
+        self.assertContains(response, "Support Request #1")
+        self.assertNotContains(response, "Update Request Status")
+
+    @patch("dashboard.views._get_json")
     def test_flask_auth_failure_returns_403_not_404(self, mock_get):
         """Rejected staff API tokens must not look like a missing request."""
         self.user.groups.add(self.group)
@@ -275,6 +308,17 @@ class US07cRequestDetailTests(TestCase):
         response = self.client.get(self.url)
 
         self.assertEqual(response.status_code, 403)
+
+    def test_unauthorised_request_detail_shows_access_denied_with_sign_out(self):
+        """Non-staff users hitting request detail get the friendly 403 escape hatch."""
+        self.client.force_login(self.user)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertContains(response, "Access denied", status_code=403)
+        self.assertContains(response, "Sign out", status_code=403)
+        self.assertContains(response, 'action="/logout/"', status_code=403)
 
     @patch("dashboard.views._get_json")
     @patch("dashboard.views.update_request_status")
