@@ -700,6 +700,70 @@ class TestDeleteRequests:
 
         assert response.status_code == 404
 
+    def test_delete_removes_triage_drafts_so_ids_cannot_reuse_old_drafts(
+        self, client: FlaskClient, staff_headers: dict[str, str]
+    ):
+        """Deleting a request also deletes its triage drafts in the same transaction."""
+        from datetime import datetime, timezone
+
+        from app import SupportRequest, TriageDraft, db
+
+        created = client.post(
+            "/api/requests",
+            json={
+                "description": "Draft cleanup on delete",
+                "category": "cooling",
+                "area": "Bolton",
+            },
+        )
+        assert created.status_code == 201
+        request_id = created.json["id"]
+        now = datetime.now(timezone.utc)
+        db.session.add(
+            TriageDraft(
+                request_id=request_id,
+                summary="Old draft for deleted request",
+                category="cooling",
+                priority="high",
+                rationale="Should not survive delete",
+                support_option="cooling centre",
+                incomplete=False,
+                missing_fields_json="[]",
+                status="pending_review",
+                applied=False,
+                simulated=True,
+                is_live=False,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.session.commit()
+
+        deleted = client.delete(
+            f"/api/requests/{request_id}",
+            headers=staff_headers,
+        )
+        assert deleted.status_code == 204
+        assert db.session.scalars(
+            db.select(TriageDraft).where(TriageDraft.request_id == request_id)
+        ).all() == []
+
+        # SQLite may reuse the deleted id; a new request must not inherit the draft.
+        replacement = client.post(
+            "/api/requests",
+            json={
+                "description": "Replacement after delete",
+                "category": "welfare",
+                "area": "Bolton",
+            },
+        )
+        assert replacement.status_code == 201
+        new_id = replacement.json["id"]
+        assert db.session.get(SupportRequest, new_id) is not None
+        assert db.session.scalars(
+            db.select(TriageDraft).where(TriageDraft.request_id == new_id)
+        ).all() == []
+
     def test_delete_releases_confirmed_booking_capacity(
         self, client: FlaskClient, staff_headers: dict[str, str]
     ):

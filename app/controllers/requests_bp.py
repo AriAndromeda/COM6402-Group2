@@ -19,6 +19,7 @@ from app.models.booking import Booking
 from app.models.cooling_centre import CoolingCentre
 from app.models.duplicate_flag import DuplicateFlag
 from app.models.support_request import SupportRequest, _lock_active_request
+from app.models.triage_draft import TriageDraft
 from app.utils.auth import require_staff
 from app.utils.captcha import captcha_is_required, verify_captcha
 from app.utils.security import log_security_event, sanitize_input
@@ -328,6 +329,13 @@ def delete_request(request_id):
 
     # Preserve the request ID before deletion
     deleted_request_id = record.id
+
+    # Triage drafts are not retained after delete. Leaving them behind lets
+    # SQLite reuse the request id and attach an old draft to a new request.
+    for draft in db.session.scalars(
+        db.select(TriageDraft).where(TriageDraft.request_id == deleted_request_id)
+    ).all():
+        db.session.delete(draft)
 
     # Release confirmed bookings back to centre capacity, then remove them so
     # deletes do not leave orphan allocations.

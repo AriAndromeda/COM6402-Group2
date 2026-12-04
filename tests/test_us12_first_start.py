@@ -180,6 +180,36 @@ def test_legacy_migration_is_repeatable_and_preserves_requests(legacy_requests_d
     assert response.json["first_started_at"] is None
 
 
+def test_start_sh_stops_when_schema_or_django_migrations_fail():
+    """start.sh must run init-db before serving and must not swallow upgrade failures."""
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "start.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "Upgrading Flask SQLite schema (init-db)" in text
+    assert text.index("init-db") < text.index("python app.py")
+    assert "python -m flask --app app init-db" in text
+    assert "if ! PORT=" in text and "init-db" in text
+    assert "if ! DJANGO_FLASK_API_URL=" in text and "migrate --noinput" in text
+    # Migration failures must exit; incidental `|| true` on kill/wait is fine.
+    assert "init-db" in text and "|| true" not in "\n".join(
+        line for line in text.splitlines() if "init-db" in line or "migrate" in line
+    )
+    assert "Django migrations failed" in text
+    assert "Flask schema upgrade failed" in text
+
+
+def test_app_py_uses_init_db_and_exits_on_schema_failure():
+    """python app.py must call init_db (not bare create_all) and abort on failure."""
+    from pathlib import Path
+
+    entry = Path(__file__).resolve().parents[1] / "app.py"
+    text = entry.read_text(encoding="utf-8")
+    assert "init_db()" in text
+    assert "db.create_all()" not in text
+    assert "Flask schema upgrade failed" in text
+
+
 def test_failed_schema_upgrade_rolls_back_and_can_be_retried(legacy_requests_db):
     def fail_after_alter(connection, cursor, statement, parameters, context, executemany):
         if statement.startswith("ALTER TABLE support_request"):

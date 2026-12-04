@@ -21,6 +21,14 @@ DJANGO_API_URL="http://127.0.0.1:5000/api"
 FLASK_PID=""
 DJANGO_PID=""
 
+# Upgrade Flask schema before serving so health is never green on a stale DB.
+# Fail hard if the shared upgrade cannot complete.
+echo "Upgrading Flask SQLite schema (init-db)..."
+if ! PORT="$FLASK_PORT" python -m flask --app app init-db; then
+    echo "Error: Flask schema upgrade failed. Fix the database before starting."
+    exit 1
+fi
+
 # Check if our Flask API is already running (expects JSON health response).
 HEALTH_CHECK=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:5000/api/health 2>/dev/null || echo "000")
 
@@ -51,6 +59,12 @@ else
         wait "$FLASK_PID" 2>/dev/null || true
         sleep 0.5
 
+        # Schema must be current on the fallback port too.
+        if ! PORT="$FLASK_PORT" python -m flask --app app init-db; then
+            echo "Error: Flask schema upgrade failed for port $FLASK_PORT."
+            exit 1
+        fi
+
         PORT=5001 python app.py > /tmp/flask.log 2>&1 &
         FLASK_PID=$!
 
@@ -71,11 +85,15 @@ else
     fi
 fi
 
-echo "Upgrading Flask SQLite schema (init-db)..."
-PORT="$FLASK_PORT" python -m flask --app app init-db 2>&1 | grep -v "^$" || true
-
 echo "Applying Django migrations..."
-DJANGO_FLASK_API_URL="$DJANGO_API_URL" python manage.py migrate --noinput 2>&1 | grep -v "^$" || true
+if ! DJANGO_FLASK_API_URL="$DJANGO_API_URL" python manage.py migrate --noinput; then
+    echo "Error: Django migrations failed. Fix migrations before starting."
+    if [ -n "$FLASK_PID" ]; then
+        kill "$FLASK_PID" 2>/dev/null || true
+        wait "$FLASK_PID" 2>/dev/null || true
+    fi
+    exit 1
+fi
 
 if [ -z "${HEATSHIELD_API_TOKEN_SIDNEY:-}" ] && [ -z "${HEATSHIELD_SKIP_STAFF_HINT:-}" ]; then
     echo "Hint: staff dashboard needs HEATSHIELD_API_TOKEN_<USERNAME> matching a Flask staff token."
