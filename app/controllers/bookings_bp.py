@@ -111,15 +111,16 @@ def create_booking():
         db.session.commit()
 
         result = booking.to_dict()
-        # US10: indicate manual mode when AI service is unavailable.
-        # Default to "manual" (AI down) and only switch to "normal" if we can
-        # confirm the live adapter is operational — never let status checks
-        # break booking creation.
+        # Bookings are always staff-managed; report normal mode only after a live
+        # generation has succeeded. Status failures must never block booking.
         result["mode"] = "manual"
         try:
             import llm_adapter as _llm_mod
             status = _llm_mod.get_adapter().public_status()
-            if status.get("mode") == "live":
+            if (
+                status.get("mode") == "live"
+                and status.get("availability") == "available"
+            ):
                 result["mode"] = "normal"
         except Exception:  # noqa: BLE001
             pass
