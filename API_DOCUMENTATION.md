@@ -10,6 +10,27 @@ The API uses JSON for data exchange.
 
 Base URL: http://127.0.0.1:5000
 
+## OpenAPI / Swagger
+
+Machine-readable API documentation is published as OpenAPI 3:
+
+| URL | Purpose |
+|-----|---------|
+| `/api/docs/` | Interactive Swagger UI |
+| `/api/openapi.json` | OpenAPI document (JSON) |
+| `/api/openapi.yaml` | OpenAPI document (YAML) |
+
+The source file is `openapi.yaml` at the repository root. It covers health,
+support requests, cooling centres and bookings (including Bearer auth).
+The OpenAPI `servers` entry uses a relative URL (`/`) so Swagger UI works on
+whatever host/port Flask is using (for example 5000 or 5001).
+
+Run the thorough API suite with:
+
+```bash
+python -m pytest tests/test_api_thorough.py -v
+```
+
 ## 1. Health Check
 
 Endpoint: GET /api/health

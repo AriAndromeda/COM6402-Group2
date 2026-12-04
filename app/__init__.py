@@ -53,16 +53,20 @@ def create_app(config_overrides=None):
     from app.controllers import (
         bookings_bp,
         centres_bp,
+        docs_bp,
         duplicates_bp,
         llm_bp,
         requests_bp,
         supervisor_bp,
+        swagger_ui_bp,
     )
 
     app.register_blueprint(requests_bp)
     app.register_blueprint(centres_bp)
     app.register_blueprint(bookings_bp)
     app.register_blueprint(duplicates_bp)
+    app.register_blueprint(docs_bp)
+    app.register_blueprint(swagger_ui_bp)
     app.register_blueprint(supervisor_bp)
     app.register_blueprint(llm_bp)
 

@@ -1,0 +1,628 @@
+openapi: 3.0.3
+info:
+  title: HeatShield API
+  description: |
+    Flask JSON API for Heat Shield support requests, cooling centres,
+    and bookings. Staff Bearer tokens are required for protected routes.
+  version: 1.0.0
+
+servers:
+  - url: /
+    description: Current host (works on any Flask port)
+
+tags:
+  - name: Health
+  - name: Support Requests
+  - name: Cooling Centres
+  - name: Bookings
+  - name: Documentation
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: Staff access token from provision_staff()
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    SupportRequest:
+      type: object
+      required:
+        - id
+        - description
+        - category
+        - area
+        - priority
+        - status
+      properties:
+        id:
+          type: integer
+        description:
+          type: string
+          maxLength: 500
+        category:
+          type: string
+          enum: [welfare, cooling, practical-assistance, medical]
+        area:
+          type: string
+          maxLength: 80
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        status:
+          type: string
+          enum: [new, in progress, completed]
+        created_at:
+          type: string
+        updated_at:
+          type: string
+
+    SupportRequestCreate:
+      type: object
+      required: [description, category, area]
+      properties:
+        description:
+          type: string
+          maxLength: 500
+        category:
+          type: string
+          enum: [welfare, cooling, practical-assistance, medical]
+        area:
+          type: string
+          maxLength: 80
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        status:
+          type: string
+          enum: [new, in progress, completed]
+        requester_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: >
+            Optional US11 requester display name for duplicate matching.
+            Accepted on create only; not included in ordinary list/detail responses.
+
+    SupportRequestUpdate:
+      type: object
+      properties:
+        description:
+          type: string
+          maxLength: 500
+        category:
+          type: string
+          enum: [welfare, cooling, practical-assistance, medical]
+        area:
+          type: string
+          maxLength: 80
+        priority:
+          type: string
+          enum: [low, medium, high, critical]
+        status:
+          type: string
+          enum: [new, in progress, completed]
+
+    CoolingCentre:
+      type: object
+      required:
+        - id
+        - name
+        - area
+        - capacity
+        - spaces_available
+        - opening_hours
+        - status
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        area:
+          type: string
+        capacity:
+          type: integer
+          minimum: 1
+        spaces_available:
+          type: integer
+          minimum: 0
+        opening_hours:
+          type: string
+        status:
+          type: string
+
+    CoolingCentreCreate:
+      type: object
+      required: [name, area, capacity]
+      properties:
+        name:
+          type: string
+        area:
+          type: string
+        capacity:
+          type: integer
+          minimum: 1
+        opening_hours:
+          type: string
+        status:
+          type: string
+
+    Booking:
+      type: object
+      required:
+        - id
+        - request_id
+        - centre_id
+        - booking_date
+        - booking_time
+        - spaces_required
+        - status
+      properties:
+        id:
+          type: integer
+        request_id:
+          type: integer
+        centre_id:
+          type: integer
+        booking_date:
+          type: string
+        booking_time:
+          type: string
+        spaces_required:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+
+    BookingCreate:
+      type: object
+      required:
+        - request_id
+        - centre_id
+        - booking_date
+        - booking_time
+        - spaces_required
+      properties:
+        request_id:
+          type: integer
+        centre_id:
+          type: integer
+        booking_date:
+          type: string
+        booking_time:
+          type: string
+        spaces_required:
+          type: integer
+          minimum: 1
+
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+
+paths:
+  /api/health:
+    get:
+      tags: [Health]
+      summary: Health check
+      operationId: getHealth
+      responses:
+        "200":
+          description: API is responding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /api/openapi.json:
+    get:
+      tags: [Documentation]
+      summary: OpenAPI document (JSON)
+      operationId: getOpenApiJson
+      responses:
+        "200":
+          description: OpenAPI 3 specification
+
+  /api/docs:
+    get:
+      tags: [Documentation]
+      summary: Swagger UI
+      operationId: getSwaggerUi
+      responses:
+        "200":
+          description: Interactive Swagger UI
+
+  /api/requests:
+    get:
+      tags: [Support Requests]
+      summary: List and filter support requests
+      operationId: listRequests
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: category
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: priority
+          in: query
+          schema:
+            type: string
+        - name: area
+          in: query
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Free-text search (description substring or exact id)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Matching requests
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SupportRequest"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags: [Support Requests]
+      summary: Create a support request (public)
+      operationId: createRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SupportRequestCreate"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportRequest"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/requests/{request_id}:
+    parameters:
+      - name: request_id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      tags: [Support Requests]
+      summary: Retrieve one support request
+      operationId: getRequest
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Request found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportRequest"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    patch:
+      tags: [Support Requests]
+      summary: Update a support request
+      operationId: updateRequest
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SupportRequestUpdate"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportRequest"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Conflict (e.g. request protected by duplicate history)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      tags: [Support Requests]
+      summary: Delete a support request
+      operationId: deleteRequest
+      security:
+        - BearerAuth: []
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Conflict (e.g. request protected by duplicate history)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/centres:
+    get:
+      tags: [Cooling Centres]
+      summary: List cooling centres
+      operationId: listCentres
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: All centres
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CoolingCentre"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags: [Cooling Centres]
+      summary: Create a cooling centre
+      operationId: createCentre
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CoolingCentreCreate"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoolingCentre"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/centres/{centre_id}:
+    get:
+      tags: [Cooling Centres]
+      summary: Retrieve one cooling centre
+      operationId: getCentre
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: centre_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Centre found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoolingCentre"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/bookings:
+    post:
+      tags: [Bookings]
+      summary: Create a booking
+      operationId: createBooking
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BookingCreate"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Conflict (closed centre or insufficient spaces)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/bookings/{booking_id}:
+    get:
+      tags: [Bookings]
+      summary: Retrieve one booking
+      operationId: getBooking
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: booking_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Booking found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+        "401":
+          description: Missing or invalid staff credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Authenticated but wrong staff role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
