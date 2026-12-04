@@ -26,6 +26,12 @@
     <nav aria-label="Staff dashboard">
         <a href="{% url 'dashboard:index' %}">Staff dashboard</a>
         · <a href="{% url 'dashboard:duplicates' %}">Duplicate review</a>
+        {% if user.is_authenticated %}
+        · <form method="post" action="{% url 'dashboard:logout' %}" style="display:inline;">
+            {% csrf_token %}
+            <button type="submit">Sign out</button>
+        </form>
+        {% endif %}
     </nav>
     {% if error %}<p role="alert">{{ error }}</p>{% endif %}
     {% block content %}{% endblock %}

@@ -222,7 +222,9 @@ After running `python manage.py migrate`, visit `/accounts/register/` to create
 a public account, then sign in at `/accounts/login/`. The account page at
 `/accounts/` includes a Sign out button. Django validates the username and
 password and stores a password hash. Public registration grants no staff or
-admin permissions. Staff continue to sign in at `/login/`.
+admin permissions. Staff continue to sign in at `/login/`. The staff dashboard
+header includes a Sign out control that ends the session and returns to
+`/login/`.
 
 Run `python -m pytest tests/test_us24.py tests/test_us07c.py` to verify
 public authentication and staff access controls.
