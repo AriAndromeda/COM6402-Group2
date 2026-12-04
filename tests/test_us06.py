@@ -1014,29 +1014,44 @@ def _create_pending_triage_draft(client, staff_headers):
     )
     assert triage.status_code == 200
     body = triage.get_json()
-    assert body["draft_id"] is not None
-    return request_id, body["draft_id"]
+    draft_id = body["draft_id"]
+    assert draft_id is not None
+
+    draft = client.get(
+        f"/api/triage-drafts/{draft_id}",
+        headers=staff_headers,
+    )
+    assert draft.status_code == 200
+    revision = draft.get_json()["revision"]
+    assert isinstance(revision, int) and revision >= 0
+    return request_id, draft_id, revision
 
 
 def test_unauthenticated_user_cannot_approve_ai_triage(client, staff_headers):
     """AI recommendations must not be approved without staff authentication."""
-    _, draft_id = _create_pending_triage_draft(client, staff_headers)
+    _, draft_id, revision = _create_pending_triage_draft(client, staff_headers)
 
-    response = client.post(f"/api/triage-drafts/{draft_id}/approve")
+    response = client.post(
+        f"/api/triage-drafts/{draft_id}/approve",
+        json={"revision": revision},
+    )
     assert response.status_code == 401
 
 
 def test_unauthenticated_user_cannot_reject_ai_triage(client, staff_headers):
     """AI recommendations must not be rejected without staff authentication."""
-    _, draft_id = _create_pending_triage_draft(client, staff_headers)
+    _, draft_id, revision = _create_pending_triage_draft(client, staff_headers)
 
-    response = client.post(f"/api/triage-drafts/{draft_id}/reject")
+    response = client.post(
+        f"/api/triage-drafts/{draft_id}/reject",
+        json={"revision": revision},
+    )
     assert response.status_code == 401
 
 
 def test_viewer_role_cannot_approve_ai_triage(client, staff_headers):
     """Non-staff roles must not approve AI triage recommendations."""
-    _, draft_id = _create_pending_triage_draft(client, staff_headers)
+    _, draft_id, revision = _create_pending_triage_draft(client, staff_headers)
     token = "us06-viewer-ai-approve-token"
     viewer = StaffUser(
         username="us06_viewer_ai_approve",
@@ -1050,6 +1065,28 @@ def test_viewer_role_cannot_approve_ai_triage(client, staff_headers):
     response = client.post(
         f"/api/triage-drafts/{draft_id}/approve",
         headers={"Authorization": f"Bearer {token}"},
+        json={"revision": revision},
+    )
+    assert response.status_code == 403
+
+
+def test_viewer_role_cannot_reject_ai_triage(client, staff_headers):
+    """Non-staff roles must not reject AI triage recommendations."""
+    _, draft_id, revision = _create_pending_triage_draft(client, staff_headers)
+    token = "us06-viewer-ai-reject-token"
+    viewer = StaffUser(
+        username="us06_viewer_ai_reject",
+        role="viewer",
+        token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        is_active=True,
+    )
+    db.session.add(viewer)
+    db.session.commit()
+
+    response = client.post(
+        f"/api/triage-drafts/{draft_id}/reject",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"revision": revision},
     )
     assert response.status_code == 403
 
@@ -1068,11 +1105,12 @@ def test_successful_ai_approve_creates_audit_record(client, staff_headers):
     staff_id = staff.id
     headers = {"Authorization": f"Bearer {token}"}
 
-    _, draft_id = _create_pending_triage_draft(client, headers)
+    _, draft_id, revision = _create_pending_triage_draft(client, headers)
 
     response = client.post(
         f"/api/triage-drafts/{draft_id}/approve",
         headers=headers,
+        json={"revision": revision},
     )
     assert response.status_code == 200
     assert response.json["applied"] is True
@@ -1109,12 +1147,15 @@ def test_successful_ai_reject_creates_audit_record(client, staff_headers):
     staff_id = staff.id
     headers = {"Authorization": f"Bearer {token}"}
 
-    _, draft_id = _create_pending_triage_draft(client, headers)
+    _, draft_id, revision = _create_pending_triage_draft(client, headers)
 
     response = client.post(
         f"/api/triage-drafts/{draft_id}/reject",
         headers=headers,
-        json={"decision_note": "Not suitable for this case"},
+        json={
+            "revision": revision,
+            "decision_note": "Not suitable for this case",
+        },
     )
     assert response.status_code == 200
     assert response.json["status"] == "rejected"
